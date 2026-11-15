@@ -19,8 +19,6 @@
 - [macOS 安装与使用](macos/README.md)：Apple Silicon，macOS 12 或更新版本。
 - [Windows 安装与使用](windows/README.md)：Windows 10/11 x64。
 
-当前版本为 1.0.2。macOS 安装包已提供；Windows 安装包将在同一发行版补充，现有 Windows 用户可继续使用 1.0.1。
-
 安装并登录 Codex Desktop 后，在电脑上打开手机助手并生成配对码；在手机浏览器打开 [codex.air-inc.top](https://codex.air-inc.top/) 输入配对码，或扫描二维码完成配对。
 
 ## 功能
