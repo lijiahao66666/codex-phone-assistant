@@ -35,6 +35,7 @@ jobs:
         with:
           dotnet-version: '8.0.x'
       - name: Prepare isolated dependencies
+        id: dependencies
         run: |
           npm ci --ignore-scripts --omit=optional --no-fund --no-audit
           if ($LASTEXITCODE) { throw 'Dependencies failed' }
@@ -61,6 +62,7 @@ jobs:
           node --test --test-concurrency=1 test/phone-flow.e2e.test.mjs test/approval-real-cli.e2e.test.mjs test/approval-notification-real-cli.e2e.test.mjs test/notification-relay.test.mjs test/notification-presence.test.mjs test/task-push-monitor.test.mjs test/web-push-service.test.mjs
           if ($LASTEXITCODE) { throw 'Phone integration failed' }
       - name: Drive desktop pairing and mobile H5 in Chrome with the isolated CLI
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         timeout-minutes: 4
         run: |
           if (!(Get-Command openssl.exe -ErrorAction SilentlyContinue)) {
