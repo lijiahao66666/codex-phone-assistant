@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
+import { isolatedCliEnv, isolatedSocketPath } from '../test-support/isolated-cli.mjs';
 import { createOwnerRuntime } from '../src/desktop/owner-runtime.mjs';
 import { createPairRelay } from '../src/relay/server.mjs';
 import { createPairedDesktopConnector } from '../src/pairing/paired-connector.mjs';
@@ -14,20 +15,22 @@ import { DesktopIpc } from '../src/desktop/ipc.mjs';
 import { desktopView } from '../src/desktop/view.mjs';
 
 const binary = process.env.CODEX_PHONE_TEST_BIN || '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
+const command = process.platform === 'win32' ? 'Get-Location' : 'pwd';
 async function until(check, label, timeout = 15000) {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) { const value = await check(); if (value) return value; await delay(20); }
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-for (const decision of ['accept', 'cancel']) test(`isolated real CLI approval via relay: ${decision}`, { timeout: 45000, skip: !existsSync(binary) && 'Set CODEX_PHONE_TEST_BIN to run the isolated CLI integration' }, async t => {
+for (const decision of ['accept', 'cancel']) test(`isolated real CLI approval via relay: ${decision}`, { timeout: 45000, skip: !process.env.CODEX_PHONE_TEST_BIN && !existsSync(binary) && 'Set CODEX_PHONE_TEST_BIN to run the isolated CLI integration' }, async t => {
+  assert.ok(existsSync(binary), 'CODEX_PHONE_TEST_BIN must point to an installed CLI');
   const dir = await mkdtemp(join(tmpdir(), 'codex-phone-approval-'));
   let calls = 0, commandFinished, terminal, nativeResponse, session, stream, reader, readLoop, connector, runtime, relay;
   const mock = createServer((req, res) => {
     let body = ''; req.on('data', chunk => { body += chunk; });
     req.on('end', () => {
       calls++; const item = calls === 1
-        ? { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'exec_command', arguments: JSON.stringify({ cmd: 'pwd', sandbox_permissions: 'require_escalated', justification: 'Verify isolated approval' }), status: 'completed' }
+        ? { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'exec_command', arguments: JSON.stringify({ cmd: command, sandbox_permissions: 'require_escalated', justification: 'Verify isolated approval' }), status: 'completed' }
         : { id: 'msg_2', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'done', annotations: [] }] };
       const response = { id: `resp_${calls}`, object: 'response', status: 'completed', output: [item], usage: { input_tokens: 10, output_tokens: 10, total_tokens: 20 } };
       res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -48,9 +51,9 @@ for (const decision of ['accept', 'cancel']) test(`isolated real CLI approval vi
     const paired = await post('/api/pair', { qrToken: code.qrToken }); assert.equal(paired.status, 200);
     const cookie = paired.headers.getSetCookie().map(value => value.split(';')[0]).join('; ');
     const credential = join(dir, 'host.json'); await writeFile(credential, JSON.stringify({ hostId: host.hostId, secret: host.secret, origin: base }), { mode: 0o600 });
-    const socketPath = join(dir, 'ipc.sock');
+    const socketPath = isolatedSocketPath(dir);
     const config = ['model_provider="mock"', 'model="mock-model"', 'approval_policy="on-request"', 'sandbox_mode="workspace-write"', 'model_providers.mock.name="mock"', `model_providers.mock.base_url="http://127.0.0.1:${mock.address().port}/v1"`, 'model_providers.mock.wire_api="responses"', 'model_providers.mock.env_key="PHONE_TEST_KEY"', 'model_providers.mock.request_max_retries=0', 'model_providers.mock.stream_max_retries=0'].flatMap(value => ['-c', value]);
-    runtime = await createOwnerRuntime({ hostId: host.hostId, codexHome: dir, dataDir: join(dir, 'assistant'), ownerOptions: { binary, cwd: dir, socketPath, startRouterWhenMissing: true, args: [...config, 'app-server'], env: { ...process.env, HOME: dir, CODEX_HOME: dir, PHONE_TEST_KEY: 'test' } } });
+    runtime = await createOwnerRuntime({ hostId: host.hostId, codexHome: dir, dataDir: join(dir, 'assistant'), ownerOptions: { binary, cwd: dir, socketPath, startRouterWhenMissing: true, args: [...config, 'app-server'], env: isolatedCliEnv(dir) } });
     runtime.owner.client.on('outbound', (_raw, message) => {
       if (message.method === 'item/completed' && message.params?.item?.type === 'commandExecution') commandFinished = message.params.item;
       if (message.method === 'turn/completed') terminal = message.params.turn;
@@ -80,6 +83,6 @@ for (const decision of ['accept', 'cancel']) test(`isolated real CLI approval vi
     await reader?.cancel().catch(() => {}); await readLoop; await connector?.close();
     if (runtime) await runtime.close({ force: true }).catch(() => {});
     await relay?.close(); await new Promise(resolve => mock.close(resolve));
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 4 });
   }
 });

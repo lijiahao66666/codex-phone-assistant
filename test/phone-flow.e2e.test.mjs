@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { isolatedCliEnv, isolatedSocketPath } from '../test-support/isolated-cli.mjs';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
@@ -27,7 +28,7 @@ async function until(check, label, timeout = 15000) {
 
 // Uses a real CLI process with an isolated home and a loopback model simulator.
 // It never reads or resumes a task from the user's Codex home.
-test('paired phone creates, switches model, sends and recovers a completed chat', { timeout: 60000, skip: !existsSync(binary) && 'Set CODEX_PHONE_TEST_BIN to run the isolated CLI integration' }, async t => {
+test('paired phone creates, switches model, sends and recovers a completed chat', { timeout: 60000, skip: !process.env.CODEX_PHONE_TEST_BIN && !existsSync(binary) && 'Set CODEX_PHONE_TEST_BIN to run the isolated CLI integration' }, async t => {
   const dir = await mkdtemp(join(tmpdir(), 'codex-phone-flow-'));
   const requestBodies = [];
   const nativeUserMessages = [], nativeStarts = [];
@@ -57,7 +58,7 @@ test('paired phone creates, switches model, sends and recovers a completed chat'
   });
   let runtime, connector, relay, reader, reading;
   let latestSession, events = '';
-  const socketPath = join(dir, 'ipc.sock');
+  const socketPath = isolatedSocketPath(dir);
   try {
     await new Promise(resolve => mock.listen(0, '127.0.0.1', resolve));
     await writeFile(join(dir, '.codex-global-state.json'), JSON.stringify({ 'local-projects': { project: { id: 'project', name: 'Isolated project', rootPaths: [dir] } } }));
@@ -68,7 +69,7 @@ test('paired phone creates, switches model, sends and recovers a completed chat'
     const post = (path, value, extra = {}) => fetch(base + path, { method: 'POST', headers: { ...headers, ...extra }, body: JSON.stringify(value) });
     relay = createPairRelay({ origin, database: join(dir, 'relay.sqlite'), requestTimeoutMs: 15000 });
     await relay.listen(port);
-    const enrolled = await post('/api/enroll', { name: 'Isolated Mac' }); assert.equal(enrolled.status, 201);
+    const enrolled = await post('/api/enroll', { name: 'Isolated desktop' }); assert.equal(enrolled.status, 201);
     const host = await enrolled.json();
     const code = await (await post('/api/host/pair-code', {}, { authorization: `Bearer ${host.secret}` })).json();
     const pairing = await post('/api/pair', { qrToken: code.qrToken }); assert.equal(pairing.status, 200);
@@ -82,7 +83,7 @@ test('paired phone creates, switches model, sends and recovers a completed chat'
       'model_providers.mock.env_key="PHONE_TEST_KEY"', 'model_providers.mock.request_max_retries=0', 'model_providers.mock.stream_max_retries=0'].flatMap(value => ['-c', value]);
     const start = async () => {
       runtime = await createOwnerRuntime({ hostId: host.hostId, codexHome: dir, dataDir: join(dir, 'assistant'),
-        ownerOptions: { binary, cwd: dir, socketPath, startRouterWhenMissing: true, args: [...config, 'app-server'], env: { ...process.env, HOME: dir, CODEX_HOME: dir, PHONE_TEST_KEY: 'test' } } });
+        ownerOptions: { binary, cwd: dir, socketPath, startRouterWhenMissing: true, args: [...config, 'app-server'], env: isolatedCliEnv(dir) } });
       runtime.owner.client.on('inbound', (_raw, message) => { if (message.method === 'turn/start') nativeStarts.push(message.params); });
       runtime.owner.client.on('outbound', (_raw, message) => { if (message.method === 'item/completed' && message.params?.item?.type === 'userMessage') nativeUserMessages.push(message.params.item); });
       connector = await createPairedDesktopConnector({ credentialPath: credential, allowInsecureForTests: true, retryMs: 25,
