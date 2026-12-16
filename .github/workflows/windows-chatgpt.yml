@@ -94,24 +94,7 @@ jobs:
             $phase = 'none'
             if ($record) {
               foreach ($key in $record.GetValueNames()) {
-                if ($key -like 'SharedBridge-*' -and $record.GetValue($key) -match ':(ready|starting|fallback)$($desktop.Count) bridge=$($bridge.Count) cli=$($cli.Count) panel=$state"
-            if ($sample -ne $prev) { Write-Host "OBS $sample"; $prev = $sample }
-            if ($state -eq '已连接 ChatGPT · 共享模式') { throw 'Unexpected paired state in empty profile' }
-            if ($desktop.Count -and $bridge.Count -and $cli.Count -and $state -eq '已连接 ChatGPT，等待手机配对') {
-              $success++
-              if ($success -ge 3) { Write-Host 'PASS: desktop, embedded CLI, bridge and unpaired assistant UI'; exit 0 }
-            } else { $success = 0 }
-            if ($tick -ge 5 -and $state -eq '未识别到可用的 ChatGPT') { break }
-          }
-          if (!$desktop.Count) {
-            Write-Host 'Checking standalone ChatGPT launch separately'
-            Start-Process "$root\ChatGPT.exe"
-            Start-Sleep 12
-            $windows = @(Get-Process ChatGPT -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$root\ChatGPT.exe" -and $_.MainWindowHandle -ne 0 -and $_.Responding })
-            Write-Host "OBS standalone windows=$($windows.Count)"
-          }
-          throw 'Assistant did not reach the unpaired desktop connection state'
-) { $phase = $Matches[1] }
+                if ($key -like 'SharedBridge-*' -and $record.GetValue($key) -match ':(ready|starting|fallback)$') { $phase = $Matches[1] }
               }
             }
             $sample = "nodes=$($nodes.Count) phase=$phase window=$($desktop.Count) bridge=$($bridge.Count) cli=$($cli.Count) panel=$state"
