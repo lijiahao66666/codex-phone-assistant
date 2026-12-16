@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2025-2026 Emanuele Di Pietro
 // Modified 2026-11-09: bounded history and live user-message retention. See README.md.
+// Modified 2026-12-16: preserve numeric request ID zero when clearing pending controls.
 // FILE: desktop-ipc-conversation-adapter.js
 // Purpose: Translates app-server JSON-RPC traffic into Codex Desktop's conversationState shape.
 // Layer: CLI helper
@@ -409,7 +410,7 @@ function applyAppServerMessageToConversationState({
         return null;
       }
       const conversation = ensureConversationInMap(conversations, threadId, { hostId, now });
-      const requestId = requestIdKey(message.params?.requestId || message.params?.request_id);
+      const requestId = requestIdKey(message.params?.requestId ?? message.params?.request_id);
       conversation.requests = conversation.requests.filter((request) => requestIdKey(request.id) !== requestId);
       conversation.updatedAt = now();
       return { threadId, changed: true };
