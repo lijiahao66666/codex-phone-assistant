@@ -1,0 +1,73 @@
+name: Windows desktop checks
+
+on:
+  push:
+    branches: [codex/windows-1.0.3-shared]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.17.1
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Prepare isolated dependencies
+        run: |
+          npm ci --ignore-scripts --omit=optional --no-fund --no-audit
+          if ($LASTEXITCODE) { throw 'Dependencies failed' }
+          $tool = Join-Path $env:RUNNER_TEMP 'codex-test-bin'
+          npm install --prefix $tool --ignore-scripts --no-fund --no-audit '@openai/codex@0.178.0-alpha.5-win32-x64'
+          if ($LASTEXITCODE) { throw 'Codex CLI install failed' }
+          $cli = @(Get-ChildItem -LiteralPath $tool -Filter codex.exe -File -Recurse)
+          if ($cli.Count -ne 1) { throw 'Expected one Windows Codex executable' }
+          "CODEX_PHONE_TEST_BIN=$($cli[0].FullName)" >> $env:GITHUB_ENV
+          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS'
+          if (!(Test-Path "$nsis\makensis.exe")) { choco install nsis -y --no-progress }
+          if (!(Test-Path "$nsis\makensis.exe")) { throw 'NSIS unavailable' }
+          New-Item -ItemType Directory -Path .tools\nsis -Force | Out-Null
+          New-Item -ItemType Junction -Path .tools\nsis\nsis-3.11 -Target $nsis | Out-Null
+      - name: Test queue, desktop sharing and restart behavior
+        run: |
+          $tests = @(Get-ChildItem test/windows-*.test.mjs,windows/test-*.mjs -File | ForEach-Object FullName)
+          node --test --test-concurrency=1 @tests test/runtime-start-stop.test.mjs
+          if ($LASTEXITCODE) { throw 'Windows tests failed' }
+      - name: Build unsigned installer and run updater tests
+        run: ./windows/build.ps1 -Force -SkipUpdateSigning
+      - name: Install and test the packaged bridge
+        run: |
+          $setup = Resolve-Path build/windows/codex-phone-assistant-windows-x64-setup.exe
+          $app = Join-Path $env:LOCALAPPDATA 'Programs\codex-phone-assistant'
+          if (Test-Path $app) { throw 'Unexpected existing installation' }
+          $proc = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
+          if ($proc.ExitCode) { throw 'Install failed' }
+          foreach ($item in @('codex-phone-assistant.exe','codex-phone-cli.exe','node.exe','WebView2Loader.dll','runtime/src/runtime.mjs')) {
+            if ((Get-FileHash "$app/$item").Hash -ne (Get-FileHash "build/windows/dist/$item").Hash) { throw "File changed: $item" }
+          }
+          $env:CODEX_PHONE_PACKAGED_BRIDGE = Join-Path $app 'codex-phone-cli.exe'
+          & "$app/node.exe" --test windows/test-shared-cli.mjs
+          if ($LASTEXITCODE) { throw 'Installed bridge failed' }
+          $uninstall = Start-Process -FilePath "$app/卸载.exe" -ArgumentList '/S' -Wait -PassThru
+          if ($uninstall.ExitCode) { throw 'Uninstall failed' }
+          for ($i=0; ($i -lt 30) -and (Test-Path "$app/codex-phone-assistant.exe"); $i++) { Start-Sleep -Milliseconds 500 }
+          if (Test-Path "$app/codex-phone-assistant.exe") { throw 'Installed files remain' }
