@@ -60,6 +60,16 @@ jobs:
           if (!(Test-Path -LiteralPath $env:CODEX_PHONE_TEST_BIN -PathType Leaf)) { throw 'Missing isolated CLI' }
           node --test --test-concurrency=1 test/phone-flow.e2e.test.mjs test/approval-real-cli.e2e.test.mjs test/approval-notification-real-cli.e2e.test.mjs test/notification-relay.test.mjs test/notification-presence.test.mjs test/task-push-monitor.test.mjs test/web-push-service.test.mjs
           if ($LASTEXITCODE) { throw 'Phone integration failed' }
+      - name: Drive desktop pairing and mobile H5 in Chrome with the isolated CLI
+        timeout-minutes: 4
+        run: |
+          if (!(Get-Command openssl.exe -ErrorAction SilentlyContinue)) {
+            $env:PATH += ";$env:ProgramFiles\Git\usr\bin"
+          }
+          npm ci --prefix windows/ci --ignore-scripts --no-fund --no-audit
+          if ($LASTEXITCODE) { throw 'Browser dependencies failed' }
+          node --test windows/ci/phone-browser.mjs
+          if ($LASTEXITCODE) { throw 'H5 browser flow failed' }
       - name: Build unsigned installer and run updater tests
         run: ./windows/build.ps1 -Force -SkipUpdateSigning
       - name: Install and test the packaged bridge
