@@ -5,7 +5,10 @@ on:
     paths:
       - .github/workflows/windows-chatgpt.yml
       - windows/Shell/**
-      - windows/ci/**
+      - public/pairing-panel.*
+      - src/runtime.mjs
+      - src/desktop/windows-shared.mjs
+      - src/desktop/shared-link.mjs
   workflow_dispatch:
 concurrency:
   group: chatgpt-smoke-${{ github.ref }}
@@ -26,7 +29,7 @@ jobs:
           $msix = Join-Path $env:RUNNER_TEMP ChatGPT-x64.msix
           curl.exe --fail --silent --show-error --location --retry 2 --max-time 180 -o $msix https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix
           if ($LASTEXITCODE) { throw 'Official package download failed' }
-          Write-Host "MSIX signature $((Get-AuthenticodeSignature $msix).Status)"
+          if ((Get-AuthenticodeSignature $msix).Status -ne 'Valid') { throw 'Invalid MSIX signature' }
           Add-AppxPackage -Path $msix
           $pkg = Get-AppxPackage -Name OpenAI.Codex
           if ($pkg.PackageFamilyName -ne 'OpenAI.Codex_2p2nqsd0c76g0' -or $pkg.Status -ne 'Ok') { throw 'Unexpected desktop package' }
@@ -69,7 +72,14 @@ jobs:
           $ui = [System.Windows.Automation.AutomationElement]
           $scope = [System.Windows.Automation.TreeScope]::Descendants
           $condition = [System.Windows.Automation.Condition]::TrueCondition
-          $states = @('未识别到可用的 ChatGPT','正在打开 ChatGPT…','正在连接 ChatGPT…','未能打开 ChatGPT','ChatGPT 已打开，共享服务未启动','已连接 ChatGPT，等待手机配对','已连接 ChatGPT · 共享模式','ChatGPT 未能启用共享模式','共享服务已启动，正在重新连接','请检查已打开的 ChatGPT','ChatGPT 已退出','重启 ChatGPT 可启用共享模式')
+          # Read the labels as UTF-8. The runner's Windows PowerShell may
+          # decode non-ASCII literals in a generated script using its ANSI page.
+          $strings = Get-Content "$dir\runtime\public\pairing-panel.js" -Raw -Encoding UTF8
+          $states = @{}
+          foreach ($entry in [regex]::Matches($strings, "(?m)^\s+([a-zA-Z]+): \['([^']+)'")) {
+            $states[$entry.Groups[2].Value] = $entry.Groups[1].Value
+          }
+          if ($states.Values -notcontains 'pair') { throw 'Missing assistant labels' }
           $success = 0
           for ($tick=0; $tick -lt 25; $tick++) {
             Start-Sleep 2
@@ -82,9 +92,21 @@ jobs:
                 $nodes = $panel.FindAll($scope,$condition)
                 $labels = @(foreach ($item in $nodes) {
                   $label = $item.Current.Name
-                  if ($label -in $states) { $label }
+                  if ($label) {
+                    foreach ($title in $states.Keys) {
+                      if ($label.Contains($title)) { $states[$title] }
+                    }
+                  }
                 })
                 if ($labels.Count) { $state = $labels[0] }
+                if ($tick -eq 12 -and $state -eq 'no-status') {
+                  foreach ($item in $nodes) {
+                    $title = $item.Current.Name
+                    if ($title -match 'ChatGPT' -and $title.Length -lt 90 -and $title -notmatch '[0-9]') {
+                      Write-Host "OBS desktop-label=$title"
+                    }
+                  }
+                }
               } catch { $state = 'panel-warming-up' }
             }
             $desktop = @(Get-Process ChatGPT -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$root\ChatGPT.exe" -and $_.MainWindowHandle -ne 0 -and $_.Responding })
@@ -99,11 +121,12 @@ jobs:
             }
             $sample = "nodes=$($nodes.Count) phase=$phase window=$($desktop.Count) bridge=$($bridge.Count) cli=$($cli.Count) panel=$state"
             if ($sample -ne $prev) { Write-Host "OBS $sample"; $prev = $sample }
-            if ($state -eq '已连接 ChatGPT · 共享模式') { throw 'Unexpected paired state in empty profile' }
-            if ($desktop.Count -and $bridge.Count -and $cli.Count -and $state -eq '已连接 ChatGPT，等待手机配对') {
-              if (++$success -ge 3) { Write-Host 'PASS: desktop, embedded CLI, bridge and unpaired assistant UI'; exit 0 }
+            if ($state -eq 'connected') { throw 'Unexpected paired state in empty profile' }
+            if ($phase -eq 'ready' -and $desktop.Count -and $bridge.Count -and $cli.Count -and $state -eq 'pair') {
+              $success++
+              if ($success -ge 3) { Write-Host 'PASS: desktop, embedded CLI, bridge and unpaired assistant UI'; exit 0 }
             } else { $success = 0 }
-            if ($tick -ge 5 -and $state -eq '未识别到可用的 ChatGPT') { break }
+            if ($tick -ge 5 -and $state -eq 'windowsMissing') { break }
           }
           if (!$desktop.Count) {
             Write-Host 'Checking standalone ChatGPT launch separately'
