@@ -40,7 +40,10 @@ internal sealed class PhoneForm : Form
     private Process? runtime;
     private Uri? panelUri;
     private WindowsDesktop? desktop;
-    private bool sharedReady;
+    private DesktopSharing? sharing;
+    private readonly System.Windows.Forms.Timer desktopTimer = new() { Interval = 1500 };
+    private string? lastState;
+    private bool confirming;
     private bool panelLoaded;
     private bool quitting;
     private bool checkingUpdates;
@@ -130,6 +133,7 @@ internal sealed class PhoneForm : Form
                 "window.webkit={messageHandlers:{pairRequest:{postMessage:x=>window.chrome.webview.postMessage(x)}}};");
             web.CoreWebView2.NavigationCompleted += (_, e) => {
                 panelLoaded = e.IsSuccess;
+                lastState = null;
                 UpdateDesktopStatus();
             };
             web.CoreWebView2.WebMessageReceived += (_, e) => {
@@ -139,11 +143,17 @@ internal sealed class PhoneForm : Form
                 try { message = e.TryGetWebMessageAsString(); }
                 catch (ArgumentException) { return; }
                 if (message == "pending") ShowPanel();
-                if (message != "open-shared" || desktop == null || sharedReady || quitting) return;
-                if (MessageBox.Show(this, "将打开电脑上的桌面端，尝试启用共享模式。已打开的程序不会自动退出。",
-                    Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
-                try { desktop.Open(); }
-                catch (Exception ex) { MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Information); }
+                if (sharing == null || confirming || quitting) return;
+                if (message == "desktop-open") sharing.Open();
+                if (message == "desktop-restart" && sharing.RestartCandidate() is { } target) {
+                    confirming = true;
+                    try {
+                        var reply = MessageBox.Show(this, "将退出并重新打开 ChatGPT，运行中的任务可能中断。建议等任务完成后再重启。",
+                            "重新启动 ChatGPT？", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+                        if (reply == DialogResult.OK && !quitting) sharing.RestartAfterConfirmation(target);
+                    } finally { confirming = false; }
+                }
+                UpdateDesktopStatus();
             };
             web.CoreWebView2.NavigationStarting += (_, e) => {
                 if (panelUri == null || !Uri.TryCreate(e.Uri, UriKind.Absolute, out var target) ||
@@ -170,7 +180,10 @@ internal sealed class PhoneForm : Form
             start.Environment.Remove("CODEX_PHONE_WINDOWS_DESKTOP_EXE");
             desktop = await discovery;
             if (quitting || IsDisposed) return;
-            desktop?.Configure(start);
+            if (desktop != null) {
+                desktop.Configure(start);
+                sharing = new DesktopSharing(desktop.Inspect, desktop.Open, desktop.RequestExit, () => Environment.TickCount64);
+            }
             runtime = Process.Start(start) ?? throw new InvalidOperationException("无法启动后台服务");
             runtime.EnableRaisingEvents = true;
             runtime.Exited += (_, _) => { if (!quitting && IsHandleCreated) BeginInvoke(ShowError); };
@@ -178,7 +191,14 @@ internal sealed class PhoneForm : Form
             var ready = new TaskCompletionSource<Uri>(TaskCreationOptions.RunContinuationsAsynchronously);
             _ = ReadRuntimeAsync(runtime.StandardOutput, ready);
             panelUri = await ready.Task.WaitAsync(TimeSpan.FromSeconds(25));
-            if (!quitting) web.Source = panelUri;
+            if (!quitting) {
+                web.Source = panelUri;
+                if (sharing != null) {
+                    RefreshDesktop();
+                    desktopTimer.Tick += (_, _) => RefreshDesktop();
+                    desktopTimer.Start();
+                }
+            }
         }
         catch (Exception ex) { MessageBox.Show(this, $"启动失败：{ex.Message}", Text, MessageBoxButtons.OK, MessageBoxIcon.Error); }
     }
@@ -187,9 +207,13 @@ internal sealed class PhoneForm : Form
     {
         try {
             while (await output.ReadLineAsync() is string line) {
-                if (line is "SHARED_READY=0" or "SHARED_READY=1") {
-                    sharedReady = line.EndsWith('1');
-                    UpdateDesktopStatus();
+                if (line is "SHARED_READY=0" or "SHARED_READY=1" || line.StartsWith("SHARED_WAIT=", StringComparison.Ordinal)) {
+                    sharing?.Signal(line switch {
+                        "SHARED_READY=1" => "connected",
+                        "SHARED_READY=0" => "off",
+                        _ => line["SHARED_WAIT=".Length..]
+                    });
+                    if (panelUri != null) RefreshDesktop();
                 } else if (line.StartsWith("PANEL_URL=", StringComparison.Ordinal) &&
                     Uri.TryCreate(line[10..], UriKind.Absolute, out var url) && url.Scheme == "http" && url.Host == "127.0.0.1") {
                     ready.TrySetResult(url);
@@ -199,10 +223,20 @@ internal sealed class PhoneForm : Form
         finally { ready.TrySetException(new InvalidOperationException("后台服务未就绪")); }
     }
 
+    private void RefreshDesktop()
+    {
+        if (quitting) return;
+        sharing?.Refresh();
+        UpdateDesktopStatus();
+    }
+
     private void UpdateDesktopStatus()
     {
-        if (quitting || !panelLoaded || desktop == null || web.IsDisposed) return;
-        web.CoreWebView2.PostWebMessageAsString(sharedReady ? "shared-ready" : "shared-off");
+        if (quitting || !panelLoaded || web.IsDisposed) return;
+        var state = sharing?.Status ?? "windowsMissing";
+        if (state == lastState) return;
+        web.CoreWebView2.PostWebMessageAsString("desktop:" + state);
+        lastState = state;
     }
 
     private void ShowError() => MessageBox.Show(this, "后台服务已退出，请退出助手后重新打开。", Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -265,6 +299,8 @@ internal sealed class PhoneForm : Form
         if (!quitting && e.CloseReason == CloseReason.UserClosing) { e.Cancel = true; Hide(); return; }
         quitting = true;
         updateTimer.Stop();
+        desktopTimer.Stop();
+        desktopTimer.Dispose();
         tray.Visible = false;
         tray.Dispose();
         if (runtime is { HasExited: false }) {

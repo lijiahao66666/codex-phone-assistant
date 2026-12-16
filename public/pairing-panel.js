@@ -6,17 +6,28 @@ const qr = document.querySelector('#qr');
 const expiry = document.querySelector('#expiry');
 const requests = document.querySelector('#requests');
 const phoneConnection = document.querySelector('#phone-connection');
-// Only the local Mac window has this bridge. The web panel has no restart API.
-const desktop = window.webkit?.messageHandlers?.desktopAction;
+// Only the installed shells receive desktop actions. No HTTP restart endpoint.
+const windowsHost = window.chrome?.webview;
+const desktop = window.webkit?.messageHandlers?.desktopAction ||
+  (windowsHost?.addEventListener && { postMessage: command => windowsHost.postMessage('desktop-' + command) });
 if (desktop) {
   const note = document.querySelector('#startup-note');
   const title = document.querySelector('#startup-title');
   const description = document.querySelector('#startup-description');
   const action = document.querySelector('#desktop-action');
   const messages = {
+    windowsMissing: ['未识别到可用的 ChatGPT', '请只打开一个已登录的桌面版本，然后重新打开手机助手。'],
+    pair: ['已连接 ChatGPT，等待手机配对', '完成配对后将自动启用共享模式。'],
+    pending: ['已连接 ChatGPT，正在准备任务服务', '助手会自动重试，无需重复启动。'],
+    account: ['正在等待 ChatGPT 登录信息', '请确认桌面端已登录，助手会自动重试。'],
+    capability: ['正在等待 ChatGPT 提供任务队列', '请检查桌面端版本，助手会自动重试。'],
+    owner: ['正在重新连接本地任务服务', '请确认桌面端运行正常，助手会自动重试。'],
+    bridgeMissing: ['ChatGPT 已打开，共享服务未启动', '请等任务完成后再重启。如仍无效，请检查桌面端版本。', 'restart'],
+    pipeFailed: ['共享服务已启动，正在重新连接', '助手会自动重连。如长时间未连接，请等任务完成后重启。', 'restart'],
+    fallback: ['ChatGPT 未能启用共享模式', '请确认桌面端已更新，等任务完成后再重启。', 'restart'],
     unavailable: ['共享模式暂不可用', '请重新打开手机助手。'],
     missing: ['未找到支持共享模式的 ChatGPT', '请将最新版 ChatGPT 安装到“应用程序”文件夹。'],
-    multiple: ['请检查已打开的 ChatGPT', '请退出其他副本，只保留“应用程序”里的 ChatGPT。'],
+    multiple: ['请检查已打开的 ChatGPT', windowsHost ? '请只保留一个桌面版本，并以相同用户权限运行。' : '请退出其他副本，只保留“应用程序”里的 ChatGPT。'],
     starting: ['正在打开 ChatGPT…'],
     checking: ['正在连接 ChatGPT…'],
     connected: ['已连接 ChatGPT · 共享模式', '手机操作不会重启 ChatGPT。'],
@@ -25,7 +36,7 @@ if (desktop) {
     stopping: ['正在等待 ChatGPT 退出…', '如有提示，请在 ChatGPT 中确认退出。'],
     stopped: ['ChatGPT 已退出', '请从这里打开 ChatGPT，启用共享模式。', 'open'],
     startFailed: ['未能打开 ChatGPT', '请确认 ChatGPT 可以正常打开，再试一次。', 'open'],
-    stopFailed: ['ChatGPT 尚未退出', '请先在 ChatGPT 中检查正在运行的任务和退出提示。', 'restart'],
+    stopFailed: ['ChatGPT 尚未退出', windowsHost ? '请检查退出提示。若 ChatGPT 缩到了托盘，请从托盘退出后点击打开。' : '请先在 ChatGPT 中检查正在运行的任务和退出提示。', 'restart'],
   };
   let command;
   window.showDesktopStatus = state => {
@@ -42,23 +53,9 @@ if (desktop) {
     if (event.isTrusted && command) desktop.postMessage(command);
   });
 }
-// Only the installed Windows shell exposes this per-window source.
-if (!desktop && window.chrome?.webview?.addEventListener) {
-  const host = window.chrome.webview;
-  const action = document.querySelector('#desktop-action');
-  host.addEventListener('message', event => {
-    if (!['shared-ready', 'shared-off'].includes(event.data)) return;
-    const ready = event.data === 'shared-ready';
-    document.querySelector('#startup-note').hidden = false;
-    document.querySelector('#startup-title').textContent = ready ? '已连接桌面端 · 共享模式' : '尚未连接共享模式';
-    document.querySelector('#startup-description').textContent = ready
-      ? '手机操作不会重启桌面端。'
-      : '若桌面端已打开，请等任务完成后完全退出，再从这里打开。';
-    action.hidden = ready;
-    action.textContent = '打开桌面端';
-  });
-  action.addEventListener('click', event => {
-    if (event.isTrusted && !action.hidden) host.postMessage('open-shared');
+if (windowsHost?.addEventListener) {
+  windowsHost.addEventListener('message', ({ data }) => {
+    if (typeof data === 'string' && data.startsWith('desktop:')) window.showDesktopStatus(data.slice(8));
   });
 }
 let devicesTimer, devicesGeneration = 0;

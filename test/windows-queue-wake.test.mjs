@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, win32 } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createDesktopQueue, supportsDesktopQueue } from '../src/desktop/desktop-queue.mjs';
+import { prepareWindowsSharedQueue, createDesktopQueue, supportsDesktopQueue } from '../src/desktop/desktop-queue.mjs';
 
 function fixture(t) {
   const root = String.raw`D:\Program Files\WindowsApps\OpenAI.Codex_123\app`;
@@ -104,4 +104,39 @@ test('losing the selected Windows installation before dispatch prevents queue/ad
   await assert.rejects(queue.enqueue(f.id, 'message'), { code: 'unavailable' });
   assert.ok(!f.methods.includes('thread/queue/add'));
   assert.deepEqual(f.launches, []);
+});
+
+test('verified Windows sharing works after an IPC-first startup before the queue file exists', async t => {
+  const { options, detect, id, methods, launches } = fixture(t);
+  assert.equal(await detect(null), false);
+  rmSync(join(options.codexHome, 'queue_1.sqlite'));
+  assert.equal(await detect(), false);
+  const seen = [];
+  const client = { async request(method) { seen.push(method); return { data: [] }; } };
+  const queue = await prepareWindowsSharedQueue(options, client);
+  assert.ok(queue);
+  assert.equal(queue.inspect(id).phone, false);
+  assert.deepEqual(seen, ['thread/queue/list']);
+  assert.deepEqual(methods, ['thread/queue/list']);
+  assert.deepEqual(launches, []);
+});
+
+test('Windows sharing requires a live shared server, the matching installation, identity and queue support on both sides', async t => {
+  const { options, methods, owner } = fixture(t);
+  const good = { request: async () => ({ data: [] }) };
+  assert.equal(await prepareWindowsSharedQueue(options, { ...good, closed: true }), null);
+  const exe = options.windows.executable;
+  options.windows.executable = 'C:\\Other\\ChatGPT.exe';
+  assert.equal(await prepareWindowsSharedQueue(options, good), null);
+  options.windows.executable = exe;
+  assert.deepEqual(methods, []);
+  assert.equal(await prepareWindowsSharedQueue(options, { request: async () => ({}) }), null);
+  const request = owner.client.request;
+  owner.client.request = async () => { throw new Error('unsupported'); };
+  assert.equal(await prepareWindowsSharedQueue(options, good), null);
+  owner.client.request = request;
+  const settings = new DatabaseSync(join(options.codexHome, '.codex-global-state.sqlite'));
+  settings.exec('DELETE FROM settings');
+  settings.close();
+  assert.equal(await prepareWindowsSharedQueue(options, good), null);
 });

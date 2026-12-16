@@ -7,6 +7,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using Microsoft.Win32;
 
 namespace CodexPhone;
 
@@ -16,8 +17,13 @@ internal sealed class SharedCli(Func<int, int, int, bool> verifyPeer)
 {
     private static readonly UTF8Encoding Utf8 = new(false, true);
 
-    internal static bool IsServer(string[] args)
+    internal static bool IsServer(string[] args) => TryServerArgs(args, out _);
+
+    // Desktop can select stdio explicitly. Replace only that transport for
+    // sharing, leaving non-stdio listeners, startup probes and auth untouched.
+    private static bool TryServerArgs(string[] args, out string[] normalized)
     {
+        normalized = args;
         int i = 0;
         while (i < args.Length && args[i] != "app-server") {
             string flag = args[i++];
@@ -28,10 +34,36 @@ internal sealed class SharedCli(Func<int, int, int, bool> verifyPeer)
         }
         if (i >= args.Length) return false;
         if (++i < args.Length && !args[i].StartsWith('-')) return false;
-        return !args.Skip(i).Any(a => a.StartsWith("--startup-", StringComparison.Ordinal)
-            || a.StartsWith("--listen=", StringComparison.Ordinal)
-            || a is "--print-startup-config" or "--help" or "-h" or "--version" or "-V" or "--listen"
-                or "--stdio" or "daemon" or "proxy" or "generate-ts" or "generate-json-schema" or "help");
+        int position = -1, count = 0;
+        for (; i < args.Length; i++) {
+            string arg = args[i];
+            if (arg is "-c" or "--config" or "--enable" or "--disable" or "--cloud-skills-snapshot" or "--code-mode-host") {
+                if (++i >= args.Length) return false;
+                continue;
+            }
+            if (arg.StartsWith("--startup-", StringComparison.Ordinal) || arg.StartsWith("--ws-", StringComparison.Ordinal)
+                || arg is "--print-startup-config" or "--help" or "-h" or "--version" or "-V" or "--"
+                    or "daemon" or "proxy" or "generate-ts" or "generate-json-schema" or "help") return false;
+            if (arg != "--stdio" && arg != "--listen" && !arg.StartsWith("--listen=", StringComparison.Ordinal)) continue;
+            if (position >= 0) return false;
+            position = i;
+            if (arg == "--listen") {
+                if (++i >= args.Length || args[i] != "stdio://") return false;
+            } else if (arg != "--stdio" && arg != "--listen=stdio://") return false;
+            count = i - position + 1;
+        }
+        if (position >= 0) normalized = [..args[..position], ..args[(position + count)..]];
+        return true;
+    }
+
+    // This is a UI hint only. Never persist CLI arguments, endpoints or errors.
+    private static void ReportBridge(string name, string state)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        try {
+            using var key = Registry.CurrentUser.CreateSubKey(@"Software\codex-phone-assistant");
+            key.SetValue("SharedBridge-" + name, $"{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}:{state}");
+        } catch (Exception e) when (e is UnauthorizedAccessException or IOException or System.Security.SecurityException) { }
     }
 
     internal static Task<int> RunAsync(string[] args) => new SharedCli(OwnsConnection).RunCoreAsync(args);
@@ -46,17 +78,18 @@ internal sealed class SharedCli(Func<int, int, int, bool> verifyPeer)
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true,
             RedirectStandardOutput = true, RedirectStandardError = true
         };
-        foreach (var arg in args) start.ArgumentList.Add(arg);
         foreach (var key in new[] { "CODEX_CLI_PATH", "CODEX_PHONE_REAL_CLI", "CODEX_PHONE_WINDOWS_PIPE", "CODEX_PHONE_SHARED_DIR" })
             start.Environment.Remove(key);
         start.Environment["CODEX_APP_RUNTIME_CLI_PATH"] = cli;
         try {
-            if (IsServer(args) && name != null && Regex.IsMatch(name, @"\Acodex-phone-[0-9a-f]{32}\z")) {
+            if (TryServerArgs(args, out var normalized) && name != null && Regex.IsMatch(name, @"\Acodex-phone-[0-9a-f]{32}\z")) {
+                foreach (var arg in normalized) start.ArgumentList.Add(arg);
                 int? status = await ServeAsync(start, name);
                 if (status != null) return status.Value;
-                while (start.ArgumentList.Count > args.Length) start.ArgumentList.RemoveAt(args.Length);
+                start.ArgumentList.Clear();
             }
             // Keep raw bytes intact for version, authentication and ordinary CLI probes.
+            foreach (var arg in args) start.ArgumentList.Add(arg);
             using var child = Process.Start(start) ?? throw new IOException();
             _ = Task.Run(async () => {
                 try { await Console.OpenStandardInput().CopyToAsync(child.StandardInput.BaseStream); }
@@ -84,6 +117,7 @@ internal sealed class SharedCli(Func<int, int, int, bool> verifyPeer)
         try {
             using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
                 PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
+            ReportBridge(name, "starting");
             server = Process.Start(start) ?? throw new IOException();
             _ = server.StandardOutput.BaseStream.CopyToAsync(Stream.Null);
             var port = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -91,6 +125,7 @@ internal sealed class SharedCli(Func<int, int, int, bool> verifyPeer)
             int number = await port.Task.WaitAsync(TimeSpan.FromSeconds(6));
             var url = new Uri($"ws://127.0.0.1:{number}/rpc");
             using var desktop = await ConnectAsync(server, url, token, session.Token);
+            ReportBridge(name, "ready");
             consumed = true;
             _ = ServePhoneAsync(pipe, server, url, token, session.Token);
             var desktopDone = BridgeAsync(desktop, Console.OpenStandardInput(), Console.OpenStandardOutput(), session.Token);
@@ -98,7 +133,10 @@ internal sealed class SharedCli(Func<int, int, int, bool> verifyPeer)
             if (await Task.WhenAny(exited, desktopDone) == exited) return server.ExitCode;
             await desktopDone;
             return 0;
-        } catch { return consumed ? 1 : null; }
+        } catch {
+            if (!consumed) ReportBridge(name, "fallback");
+            return consumed ? 1 : null;
+        }
         finally {
             session.Cancel();
             if (server != null) {
@@ -197,8 +235,16 @@ internal sealed class SharedCli(Func<int, int, int, bool> verifyPeer)
                     await tcp.ConnectAsync(IPAddress.Loopback, url.Port, ct);
                     // Verify the accepted TCP connection before exposing the
                     // capability. A stale port or PID alone is not an identity.
-                    if (server.HasExited || !verifyPeer(server.Id, url.Port, ((IPEndPoint)tcp.LocalEndPoint!).Port)
-                        || server.HasExited) throw new IOException("Shared server changed");
+                    // TCP ownership may become visible just after connect. Retry
+                    // the check on this socket only, before sending any bytes.
+                    int clientPort = ((IPEndPoint)tcp.LocalEndPoint!).Port;
+                    for (int attempt = 0; ; attempt++) {
+                        if (server.HasExited) throw new IOException("Shared server exited");
+                        if (verifyPeer(server.Id, url.Port, clientPort)) break;
+                        if (attempt == 5) throw new IOException("Unverified shared server");
+                        await Task.Delay(40, ct);
+                    }
+                    if (server.HasExited) throw new IOException("Shared server exited");
                     return new NetworkStream(tcp, ownsSocket: true);
                 } catch { tcp.Dispose(); throw; }
             }

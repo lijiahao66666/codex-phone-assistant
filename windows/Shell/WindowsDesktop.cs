@@ -100,9 +100,59 @@ internal sealed record WindowsDesktop(string Exe, string Cli, string PipeName)
         info.Environment["CODEX_PHONE_WINDOWS_PIPE"] = PipeName;
     }
 
+    public DesktopSnapshot Inspect()
+    {
+        DesktopInstance? main = null;
+        using var self = Process.GetCurrentProcess();
+        foreach (string name in Names)
+            foreach (var process in Process.GetProcessesByName(name))
+                using (process) {
+                    try {
+                        if (process.SessionId != self.SessionId) continue;
+                        var path = process.MainModule?.FileName;
+                        if (!Paths.Equals(path, Exe)) {
+                            if (Resolve(path) != null) return new(null, Other: true);
+                            continue;
+                        }
+                        var ticks = process.StartTime.ToUniversalTime().Ticks;
+                        // Electron child processes have the same image. Only
+                        // request a normal close of the original main process.
+                        if (main == null || ticks < main.Value.StartTicks) main = new(process.Id, ticks);
+                    } catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException) {
+                        // Ignore processes that exited while being enumerated.
+                        try { if (!process.HasExited && process.SessionId == self.SessionId) return new(null, Other: true); }
+                        catch { return new(null, Other: true); }
+                    }
+                }
+        string? bridge = null;
+        if (main is { } app) {
+            try {
+                using var key = Registry.CurrentUser.OpenSubKey(@"Software\codex-phone-assistant");
+                if (key?.GetValue("SharedBridge-" + PipeName) is string record &&
+                    record.Split(':') is [var stamp, var phase] && long.TryParse(stamp, out long seconds) &&
+                    seconds >= new DateTimeOffset(app.StartTicks, TimeSpan.Zero).ToUnixTimeSeconds())
+                    bridge = phase;
+            } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {}
+        }
+        return new(main, Bridge: bridge);
+    }
+
+    public bool RequestExit(DesktopInstance target)
+    {
+        try {
+            using var app = Process.GetProcessById(target.Pid);
+            using var self = Process.GetCurrentProcess();
+            if (app.SessionId != self.SessionId || app.StartTime.ToUniversalTime().Ticks != target.StartTicks
+                || !Paths.Equals(app.MainModule?.FileName, Exe) || app.HasExited || app.MainWindowHandle == IntPtr.Zero) return false;
+            return app.CloseMainWindow();
+        } catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) {
+            return false;
+        }
+    }
+
     public void Open()
     {
-        if (Running().Count != 0) throw new InvalidOperationException("请先保存工作并从托盘完全退出桌面端，再点击打开。手机助手不会自动退出桌面端。");
+        if (Running().Count != 0) throw new InvalidOperationException("ChatGPT 已在运行。");
         var bridge = Path.Combine(AppContext.BaseDirectory, "codex-phone-cli.exe");
         if (Resolve(Exe) is not { } target || !Paths.Equals(target.Cli, Cli) || !File.Exists(bridge))
             throw new InvalidOperationException("桌面程序已更改，请重新启动手机助手。");

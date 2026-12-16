@@ -13,7 +13,7 @@ import { readProcessStartIdentity, reconcileExitedRecoveryExecutions } from './r
 import { createCreatedThreadOwner } from './created-thread-owner.mjs';
 import { openDesktopThread } from './open-thread.mjs';
 import { readProjectState } from './project-state.mjs';
-import { createDesktopQueue, supportsDesktopQueue } from './desktop-queue.mjs';
+import { createDesktopQueue, prepareWindowsSharedQueue, supportsDesktopQueue } from './desktop-queue.mjs';
 import { trace } from './diagnostics.mjs';
 
 export async function confirmRecoverySnapshot(threadId, ownerId, { socketPath, timeoutMs = 15000, createSession, createClient } = {}) {
@@ -138,6 +138,9 @@ export async function createOwnerRuntime({ hostId, codexHome = join(homedir(), '
     const router = new OwnerRouter({ discover, verifyOwner, localOwner: owner, createdThreadOwner, historicalThreadOwner: createdThreadOwner, projects, journal, hostId, recoveryExecution, competeUnknown: true,
       confirmRecovery: (threadId, ownerId) => confirmRecoverySnapshot(threadId, ownerId, { createClient: sharedClient }) });
     router.desktopQueue = desktopQueue;
+    if (process.platform === 'win32' && !wakeQueuedThread && !openCreatedThread && socketPath === defaultSocketPath) {
+      router.prepareSharedQueue = (client, pending) => prepareWindowsSharedQueue({ owner, codexHome, hostId, journal, trace }, client, pending);
+    }
     let childExited = false, resolveChildExit;
     const childExit = new Promise(resolve => { resolveChildExit = resolve; });
     const onChildExit = () => {

@@ -56,15 +56,37 @@ export async function supportsDesktopQueue({ owner, codexHome, createClient, pla
   try { await client.connect(); return false; }
   catch (error) { if (!['ENOENT', 'ECONNREFUSED'].includes(error.code)) return false; }
   finally { await client.close(); }
+  return supportsQueueList(owner.client);
+}
+
+async function supportsQueueList(client) {
   const threadId = randomUUID();
   try {
-    const response = await owner.client.request('thread/queue/list', { threadId, limit: 1 }, { observe: false });
+    const response = await client.request('thread/queue/list', { threadId, limit: 1 }, { observe: false });
     return Array.isArray(response?.data);
   } catch (error) {
     // A recognized queue/list checks that the rollout exists, unlike an
     // unsupported RPC method. Never create a chat just to probe this feature.
     return error?.rpcError?.message?.includes('no rollout found for thread id ' + threadId) === true;
   }
+}
+
+// The Desktop pipe can arrive after the helper started, before the first
+// queue file exists, or alongside a live legacy IPC listener. Only an actual
+// shared connection can elect this route. Ordinary queue fallback continues
+// to prefer native IPC and requires the persisted queue.
+export async function prepareWindowsSharedQueue({ owner, codexHome, hostId, journal, trace, windows }, client, pending = () => {}) {
+  if (!client || client.closed || owner.state !== 'ready' || !windowsQueueTarget(owner, windows)) return null;
+  if (!existsSync(join(codexHome, '.codex-global-state.sqlite')) || !readDesktopIdentity(codexHome)) {
+    pending('account');
+    return null;
+  }
+  if (!await supportsQueueList(owner.client) || client.closed || !await supportsQueueList(client)) {
+    pending('capability');
+    return null;
+  }
+  if (client.closed || owner.state !== 'ready' || !windowsQueueTarget(owner, windows)) return null;
+  return createDesktopQueue({ owner, codexHome, hostId, journal, trace, platform: 'win32', windows });
 }
 
 export function createDesktopQueue({ owner, hostId, codexHome, journal, trace = () => {},

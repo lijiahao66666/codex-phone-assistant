@@ -35,13 +35,22 @@ if (process.env.HUB_IMAGE_PREVIEW === '1') {
 const sharedLink = new EventEmitter();
 sharedLink.current = null;
 let reported;
+function reportState(state) {
+  if (state === reported || stopping) return;
+  reported = state;
+  console.log(state);
+}
 function reportDesktop(client) {
-  const ready = Boolean(client && !client.closed);
-  if (ready === reported) return;
-  reported = ready;
-  console.log('SHARED_READY=' + Number(ready));
+  if (windowsPipe && !client && sharedLink.current && !sharedLink.current.closed) {
+    reportState('SHARED_WAIT=pending');
+    return;
+  }
+  reportState('SHARED_READY=' + Number(Boolean(client && !client.closed)));
 }
 sharedLink.on('selected', reportDesktop);
+sharedLink.on('shared-pending', reason => {
+  if (windowsPipe) reportState('SHARED_WAIT=' + reason);
+});
 const windowsPipe = process.platform === 'win32' && process.env.CODEX_PHONE_WINDOWS_DESKTOP_EXE &&
   process.env.CODEX_BIN && process.env.CODEX_PHONE_WINDOWS_PIPE;
 const endpoint = windowsPipe || (process.platform === 'darwin' && process.env.CODEX_PHONE_SHARED_DIR);
@@ -49,7 +58,8 @@ const sharedWatcher = endpoint
   ? watchSharedDesktop(endpoint, client => {
     sharedLink.current = client;
     sharedLink.emit('change');
-    if (!connector || !client) reportDesktop(client);
+    if (windowsPipe && client) reportState(connector || startPromise ? 'SHARED_WAIT=pending' : 'SHARED_WAIT=pair');
+    else if (!connector || !client) reportDesktop(client);
   }, windowsPipe ? { open: connectWindowsDesktop } : {}) : null;
 function startConnector() {
   if (connector || stopping || stopChecking) return Promise.resolve();
@@ -62,7 +72,14 @@ async function startConnectorOnce() {
     ...(sharedWatcher ? { sharedLink } : {}),
     imageUpload: process.env.HUB_IMAGE_UPLOAD === '1',
     async createOwnerRouter(hostId) {
-      try { ownerRuntime = await createOwnerRuntime({ hostId }); return ownerRuntime.router; }
+      if (stopping) return undefined;
+      if (ownerRuntime) return ownerRuntime.router;
+      try {
+        const runtime = await createOwnerRuntime({ hostId });
+        if (stopping) { await runtime.close({ force: true }); return undefined; }
+        ownerRuntime = runtime;
+        return runtime.router;
+      }
       catch { console.error('新聊天服务不可用，已有桌面聊天仍可查看。'); return undefined; }
     },
     modelRequest: (method, params) => { if (!ownerRuntime) throw new Error('Model catalog unavailable'); return ownerRuntime.owner.request(method, params); },
