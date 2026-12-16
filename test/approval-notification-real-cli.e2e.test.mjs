@@ -24,7 +24,16 @@ async function until(check, label, timeout = 15000) {
   throw new Error(`Timed out waiting for ${label}`);
 }
 
-test('isolated real CLI approval reaches the notification delivery sink', { timeout: 45000, skip: !process.env.CODEX_PHONE_TEST_BIN && !existsSync(binary) && 'Set CODEX_PHONE_TEST_BIN to run the isolated CLI integration' }, async t => {
+const scenarios = [
+  ['approval', '任务等待审批', { type: 'function_call', call_id: 'call_1', name: 'exec_command',
+    arguments: JSON.stringify({ cmd: command, sandbox_permissions: 'require_escalated', justification: 'Isolated approval test' }) }],
+  ['question', '任务需要回答', { type: 'function_call', call_id: 'call_1', name: 'request_user_input',
+    arguments: JSON.stringify({ questions: [{ id: 'choice', header: 'Scope', question: 'Private question',
+      options: [{ label: 'One', description: 'First' }, { label: 'Two', description: 'Second' }] }] }) }],
+  ['completed', '任务已完成', { type: 'message', role: 'assistant',
+    content: [{ type: 'output_text', text: 'Private reply', annotations: [] }] }],
+];
+for (const [kind, title, output] of scenarios) test('isolated CLI notification delivery: ' + kind, { timeout: 45000, skip: !process.env.CODEX_PHONE_TEST_BIN && !existsSync(binary) && 'Set CODEX_PHONE_TEST_BIN to run the isolated CLI integration' }, async t => {
   assert.ok(existsSync(binary), 'CODEX_PHONE_TEST_BIN must point to an installed CLI');
   const dir = await mkdtemp(join(tmpdir(), 'codex-phone-approval-push-'));
   const deliveries = [], events = [];
@@ -35,7 +44,7 @@ test('isolated real CLI approval reaches the notification delivery sink', { time
     req.on('end', () => { void (async () => {
       await gate;
       if (res.destroyed) return;
-      const item = { id: 'fc_1', type: 'function_call', call_id: 'call_1', name: 'exec_command', arguments: JSON.stringify({ cmd: command, sandbox_permissions: 'require_escalated', justification: 'Isolated approval test' }), status: 'completed' };
+      const item = { id: 'item_1', status: 'completed', ...output };
       const response = { id: 'resp_1', object: 'response', status: 'completed', output: [item], usage: { input_tokens: 10, output_tokens: 10, total_tokens: 20 } };
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       for (const [type, payload] of [['response.created', { type: 'response.created', response: { ...response, status: 'in_progress', output: [] } }], ['response.output_item.added', { type: 'response.output_item.added', output_index: 0, item }], ['response.output_item.done', { type: 'response.output_item.done', output_index: 0, item }], ['response.completed', { type: 'response.completed', response }]]) res.write(`event: ${type}\ndata: ${JSON.stringify(payload)}\n\n`);
@@ -61,7 +70,7 @@ test('isolated real CLI approval reaches the notification delivery sink', { time
     const cookie = paired.headers.getSetCookie().map(value => value.split(';')[0]).join('; ');
     const credential = join(dir, 'host.json'); await writeFile(credential, JSON.stringify({ hostId: host.hostId, secret: host.secret, origin: base }), { mode: 0o600 });
     const socketPath = isolatedSocketPath(dir);
-    const config = ['model_provider="mock"', 'model="mock-model"', 'approval_policy="on-request"', 'sandbox_mode="workspace-write"', 'model_providers.mock.name="mock"', `model_providers.mock.base_url="http://127.0.0.1:${mock.address().port}/v1"`, 'model_providers.mock.wire_api="responses"', 'model_providers.mock.env_key="PHONE_TEST_KEY"', 'model_providers.mock.request_max_retries=0', 'model_providers.mock.stream_max_retries=0'].flatMap(value => ['-c', value]);
+    const config = ['features.default_mode_request_user_input=true', 'model_provider="mock"', 'model="mock-model"', 'approval_policy="on-request"', 'sandbox_mode="workspace-write"', 'model_providers.mock.name="mock"', `model_providers.mock.base_url="http://127.0.0.1:${mock.address().port}/v1"`, 'model_providers.mock.wire_api="responses"', 'model_providers.mock.env_key="PHONE_TEST_KEY"', 'model_providers.mock.request_max_retries=0', 'model_providers.mock.stream_max_retries=0'].flatMap(value => ['-c', value]);
     runtime = await createOwnerRuntime({ hostId: host.hostId, codexHome: dir, dataDir: join(dir, 'assistant'), ownerOptions: { binary, cwd: dir, socketPath, startRouterWhenMissing: true, args: [...config, 'app-server'], env: isolatedCliEnv(dir) } });
     created = await runtime.owner.create({ cwd: dir, model: 'mock-model' });
     const createSession = ({ conversationId, hostId }) => new DesktopSession({ conversationId, hostId, retryBaseMs: 20, createClient: () => new DesktopIpc({ socketPath, timeout: 1000 }) });
@@ -79,19 +88,21 @@ test('isolated real CLI approval reaches the notification delivery sink', { time
     const subscription = { endpoint: `https://web.push.apple.com/${randomUUID()}`, keys: { p256dh: ecdh.getPublicKey().toString('base64url'), auth: randomBytes(16).toString('base64url') } };
     const subscribed = await post('/api/notifications', { subscription }, { cookie }); assert.equal(subscribed.status, 200, await subscribed.clone().text());
     await until(() => monitor?.records.get(created.id)?.summary, 'initial monitor baseline');
-    assert.equal(events.length, 0, 'initial history does not produce an approval');
+    assert.equal(events.length, 0, 'initial history must not produce a notification');
     await runtime.owner.startTurn(created.id, 'run isolated command');
     recency++;
     await until(() => monitor.records.get(created.id)?.summary?.active && monitor.entries.has(created.id), 'monitor observing the active turn');
     releaseModel();
-    await until(() => deliveries.some(value => value.kind === 'approval'), 'approval notification delivery');
-    assert.equal(events.filter(value => value.kind === 'approval').length, 1);
+    await until(() => deliveries.some(value => value.kind === kind), kind + ' notification delivery');
+    assert.equal(events.filter(value => value.kind === kind).length, 1);
     assert.equal(deliveries.length, 1);
     const delivered = deliveries[0];
-    assert.equal(delivered.title, '任务等待审批'); assert.equal(delivered.threadId, created.id);
+    assert.equal(delivered.title, title); assert.equal(delivered.threadId, created.id);
     assert.equal(delivered.hostId, host.hostId); assert.equal(delivered.deviceId, phone.deviceId);
     assert.equal(delivered.eventId, events[0].eventId);
-    assert.equal(JSON.stringify(delivered).includes(command), false, 'notification must not disclose the command');
+    for (const privateText of [command, 'Private question', 'Private reply', 'run isolated command']) {
+      assert.equal(JSON.stringify(delivered).includes(privateText), false, 'notification leaked task content');
+    }
     t.diagnostic('Real isolated CLI, follower IPC, monitor, connector and relay; model response and push transport are local test doubles. No iPhone delivery is claimed.');
   } finally {
     releaseModel(); await connector?.close();
