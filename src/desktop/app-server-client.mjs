@@ -6,15 +6,22 @@ import { randomUUID } from 'node:crypto';
 const trackedWrites = new Set(['thread/start', 'thread/resume', 'turn/start', 'turn/steer', 'turn/interrupt', 'thread/settings/update']);
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-// Owns one stdio app-server. Observers receive each outbound request exactly once.
+// Own a stdio child or borrow a connection to Desktop's server, never both.
 export class AppServerClient extends EventEmitter {
-  constructor({ binary, cwd, env = process.env, timeout = 15000, args = ['app-server'], spawnProcess = spawn, lateResponseLimit = 1024 } = {}) {
+  constructor({ binary, cwd, socket, env = process.env, timeout = 15000, args = ['app-server'], spawnProcess = spawn, lateResponseLimit = 1024 } = {}) {
     super();
-    if (!binary || !cwd) throw new TypeError('binary and cwd required');
+    if (!socket && (!binary || !cwd)) throw new TypeError('binary and cwd required');
     if (!Number.isInteger(lateResponseLimit) || lateResponseLimit < 1 || lateResponseLimit > 4096) throw new TypeError('invalid late response limit');
-    this.child = spawnProcess(binary, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
     this.pending = new Map(); this.nextId = 0; this.timeout = timeout; this.closed = false;
     this.instanceId = randomUUID(); this.lateResponseLimit = lateResponseLimit; this.lateResponses = new Map();
+    if (socket) {
+      this.socket = socket;
+      socket.on('message', data => this.#receive(data.toString()));
+      socket.on('error', error => this.#fail(error));
+      socket.once('close', () => this.#fail(new Error('Desktop disconnected')));
+      return;
+    }
+    this.child = spawnProcess(binary, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
     this.child.stderr.resume();
     this.lines = createInterface({ input: this.child.stdout, crlfDelay: Infinity });
     this.lines.on('line', raw => this.#receive(raw));
@@ -46,14 +53,20 @@ export class AppServerClient extends EventEmitter {
     });
   }
   sendRaw(raw) {
+    if (this.socket) {
+      if (this.closed || this.socket.readyState !== this.socket.OPEN) throw new Error('Desktop disconnected');
+      this.socket.send(raw);
+      return;
+    }
     if (this.closed || !this.child.stdin.writable) throw new Error('app-server unavailable');
     this.child.stdin.write(`${raw}\n`);
   }
   invalidate(error) { this.#fail(error); }
   #receive(raw) {
+    if (this.closed) return;
     let message;
-    try { message = JSON.parse(raw); } catch { this.#fail(new Error('invalid app-server JSON')); this.child.kill(); return; }
-    if (!message || typeof message !== 'object' || Array.isArray(message)) { this.#fail(new Error('invalid app-server message')); this.child.kill(); return; }
+    try { message = JSON.parse(raw); } catch { this.#fail(new Error('invalid app-server JSON')); this.child?.kill(); return; }
+    if (!message || typeof message !== 'object' || Array.isArray(message)) { this.#fail(new Error('invalid app-server message')); this.child?.kill(); return; }
     this.emit('outbound', raw, message);
     if (message.id == null || message.method) return;
     const late = this.lateResponses.get(message.id);
@@ -79,9 +92,10 @@ export class AppServerClient extends EventEmitter {
     if (this.closed) return;
     this.closed = true;
     for (const pending of this.pending.values()) { clearTimeout(pending.timer); pending.reject(error); }
-    this.pending.clear(); this.lateResponses.clear(); this.lines.close(); this.emit('unavailable', error);
+    this.pending.clear(); this.lateResponses.clear(); this.lines?.close(); this.socket?.terminate(); this.emit('unavailable', error);
   }
   async close() {
+    if (this.socket) { this.#fail(new Error('Desktop connection closed')); return; }
     if (!this.child.pid || this.child.exitCode !== null || this.child.signalCode !== null) return;
     if (!this.closed) this.#fail(new Error('app-server closed'));
     await new Promise(resolve => {

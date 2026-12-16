@@ -426,7 +426,10 @@ export class TaskNotificationMonitor {
     entry.listener = change => {
       if (!this.running || this.entries.get(id) !== entry) return;
       if (change?.status !== 'ready' || !session.value) return fail();
+      // Record when the snapshot arrived. A subsequent turn may have already
+      // started by the time the coalescing timer processes this one.
       entry.latest = session.value;
+      entry.receivedAt = this.now();
       if (!entry.initialized) {
         clearTimeout(entry.snapshotTimer); entry.initialized = true;
         this.#process(id, entry, record); this.#pump();
@@ -464,7 +467,7 @@ export class TaskNotificationMonitor {
       this.#clear(id, eventId, 'resolved'); record.emittedControls.delete(eventId);
     }
     if (summary.controls.length || record.emittedControls?.size) summary.active = true;
-    record.summary = summary; record.readScopeKey = entry.readScopeKey; record.observedAt = this.now(); record.failed = false; record.retryAt = 0; record.failures = 0;
+    record.summary = summary; record.readScopeKey = entry.readScopeKey; record.observedAt = entry.receivedAt; record.failed = false; record.retryAt = 0; record.failures = 0;
     // A turn that asks the user for input remains a question notification even
     // if its runtime also reports completed. Do not add a second completion
     // notification when that same question is subsequently answered.

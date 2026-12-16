@@ -2,11 +2,12 @@ import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { switchingConnector } from '../desktop/shared-link.mjs';
 import { createPreviewConnector } from '../transport/preview-connector.mjs';
 import { isCredentialStatSecure } from './credential-security.mjs';
 
 // Read the credential produced by pairing-cli without exposing it to logs.
-export async function createPairedDesktopConnector({ credentialPath, allowInsecureForTests = false, createOwnerRouter, ...options }) {
+export async function createPairedDesktopConnector({ credentialPath, allowInsecureForTests = false, createOwnerRouter, sharedLink, ...options }) {
   if (typeof credentialPath !== 'string' || !isAbsolute(credentialPath)) throw new TypeError('Absolute credential path required');
   const file = await open(credentialPath, constants.O_RDONLY | (constants.O_NOFOLLOW || 0));
   let config;
@@ -25,7 +26,11 @@ export async function createPairedDesktopConnector({ credentialPath, allowInsecu
   const url = new URL('/connector', origin);
   url.protocol = origin.protocol === 'https:' ? 'wss:' : 'ws:';
   const ownerRouter = createOwnerRouter ? await createOwnerRouter(config.hostId) : options.ownerRouter;
-  return createPreviewConnector({ ...options, ownerRouter, hostId: config.hostId, url: url.href, secret: config.secret, allowInsecureForTests });
+  const create = sharedClient => createPreviewConnector({ ...options, ownerRouter, sharedClient,
+    hostId: config.hostId, url: url.href, secret: config.secret, allowInsecureForTests });
+  if (sharedLink && ownerRouter?.desktopQueue) return switchingConnector(sharedLink, create);
+  sharedLink?.emit('selected', null);
+  return create(null);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

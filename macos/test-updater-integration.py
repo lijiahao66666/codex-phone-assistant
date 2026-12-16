@@ -65,7 +65,9 @@ source=source[:a]+'''    private func configureUpdater(in menu: NSMenu) {
 
 '''+source[b:]
 source=source.replace('window.makeKeyAndOrderFront(nil)','window.orderOut(nil)').replace('NSApp.activate(ignoringOtherApps: true)','// Test app does not take focus')
-source=source.replace('alert.beginSheetModal(for: window)', 'testLog("quit-blocked")')
+# The ChatGPT restart sheet is independent of the updater. Only instrument
+# the helper quit path, never replace a sheet's Swift completion handler.
+source=source.replace('alert.beginSheetModal(for: window)\n', 'testLog("quit-blocked")\n')
 assert 'self.terminationWaitAlert = alert' in source, 'Production Swift must keep waiting after the 15-second notification'
 source=source.replace('self.terminationWaitAlert = alert', 'self.terminationWaitAlert = alert; testLog("wait-alert-shown")')
 source=source.replace('window.endSheet(alert.window); terminationWaitAlert = nil', 'window.endSheet(alert.window); terminationWaitAlert = nil; testLog("wait-alert-dismissed")')

@@ -1,0 +1,30 @@
+#!/bin/sh
+# Only wrap the desktop's regular app-server. All other CLI operations exec
+# the bundled CLI directly, including version probes and startup authentication.
+set -eu
+cli=/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex
+base=${0%/*}
+is_desktop_server() {
+  while :; do
+    [ "$#" -gt 0 ] || return 1
+    case "$1" in
+      -c|--config|--enable|--disable) [ "$#" -gt 1 ] || return 1; shift 2 ;;
+      --config=*|--enable=*|--disable=*) shift ;;
+      app-server) shift; break ;;
+      *) return 1 ;;
+    esac
+  done
+  case "${1-}" in ''|-*) ;; *) return 1 ;; esac
+  for arg do
+    case "$arg" in
+      --startup-*|--print-startup-config|--help|-h|--version|-V|--listen|--listen=*|--stdio|daemon|proxy|generate-ts|generate-json-schema|help) return 1 ;;
+    esac
+  done
+}
+unset CODEX_CLI_PATH
+export CODEX_APP_RUNTIME_CLI_PATH="$cli"
+if [ -n "${CODEX_PHONE_SHARED_DIR:-}" ] && [ -x "$base/../node" ] && [ -f "$base/shared-cli.mjs" ] && is_desktop_server "$@"; then
+  unset NODE_OPTIONS NODE_PATH
+  exec "$base/../node" "$base/shared-cli.mjs" "$cli" "$@"
+fi
+exec "$cli" "$@"

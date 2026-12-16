@@ -51,6 +51,10 @@ function closeAllPickers() {
   for (const item of pickerRegistry) { item.panel.hidden = true; item.trigger.setAttribute?.('aria-expanded', 'false'); }
 }
 function renderPickerPanel(item) {
+  if (item === modelPicker) {
+    item.renderedSource = newDraft ? newModelSignature : modelControlSignature;
+    item.panel.scrollTop = 0;
+  }
   if (item.view) {
     const view = item.view;
     const back = element('button', 'picker-back', item.title);
@@ -95,11 +99,20 @@ function renderPickerPanel(item) {
 function syncPicker(item) {
   const options = pickerOptions(item.select);
   const current = options.find(option => String(option.value) === String(item.select.value)) || options[0];
-  item.label.textContent = item.labelFor ? item.labelFor(current) : (current?.textContent || item.placeholder);
+  const label = item.labelFor ? item.labelFor(current) : (current?.textContent || item.placeholder);
+  if (item.label.textContent !== label) item.label.textContent = label;
   item.trigger.hidden = Boolean(item.select.hidden);
   item.trigger.disabled = Boolean(item.select.disabled);
   if (item.select.hidden || item.select.disabled) { item.panel.hidden = true; item.view = null; item.trigger.setAttribute?.('aria-expanded', 'false'); }
-  else if (!item.panel.hidden) renderPickerPanel(item);
+  else if (!item.panel.hidden) {
+    // A blur or live status update can run between touchstart and click. Keep
+    // the actual button attached until the available choices have changed.
+    if (item === modelPicker) {
+      if (item.renderedSource === (newDraft ? newModelSignature : modelControlSignature)) return;
+      item.view = null;
+    }
+    renderPickerPanel(item);
+  }
 }
 function syncAllPickers() { for (const item of pickerRegistry) syncPicker(item); }
 function applyPickerValue(select, value) {
@@ -137,6 +150,23 @@ function createPicker(select, { className, title, placeholder, direction = 'up',
   return item;
 }
 const modelPicker = createPicker(modelControl, { className: 'picker-model', title: '选择模型', placeholder: '模型', submenu: modelEffortView, labelFor: modelTriggerLabel });
+// Finish a stationary tap on the original button, before iOS synthesizes a
+// click at the same position over a different row or the chat underneath.
+let modelTap;
+modelPicker.panel.addEventListener('touchstart', event => {
+  modelTap = event.touches.length === 1 ? event.target.closest?.('button') : null;
+}, { passive: true });
+for (const type of ['touchmove', 'touchcancel']) {
+  modelPicker.panel.addEventListener(type, () => { modelTap = null; }, { passive: true });
+}
+modelPicker.panel.addEventListener('touchend', event => {
+  const button = modelTap;
+  modelTap = null;
+  if (!button || !event.cancelable || event.defaultPrevented || event.touches.length ||
+      modelPicker.panel.hidden || !modelPicker.panel.contains(button)) return;
+  event.preventDefault();
+  button.click();
+}, { passive: false });
 modelControls.append?.(modelPicker.trigger, modelPicker.panel);
 const projectPicker = createPicker(currentProject, { className: 'picker-project', title: '选择项目目录', placeholder: '项目', direction: 'down' });
 currentProject.after?.(projectPicker.trigger);
@@ -226,6 +256,7 @@ async function loadModels() {
 let modelControlSignature = '';
 function updateModelControl() {
   if (newDraft) { modelControls.hidden = false; renderNewModels(); return; }
+  newModelSignature = '';
   const pending = selectedId ? pendingModelChanges.get(selectedId) : null;
   const shownModel = pending?.model || liveModel?.model;
   const shownEffort = pending?.effort || liveModel?.effort;
@@ -361,7 +392,7 @@ const goalPanel = document.querySelector('#goal-panel');
 const questionPanel = document.createElement('section');
 questionPanel.className = 'question-panel';
 questionPanel.hidden = true;
-questionPanel.setAttribute('aria-label', '待回答的问题');
+questionPanel.setAttribute('aria-label', '待回答的问题和待审批的请求');
 document.querySelector('.composer')?.before?.(questionPanel);
 const goalStatus = document.querySelector('#goal-status');
 const goalObjective = document.querySelector('#goal-objective');
@@ -903,6 +934,8 @@ function normalizeNewModelChoice() {
 }
 let newModelSignature = '';
 function renderNewModels() {
+  // Live conversations and drafts share the same native select elements.
+  modelControlSignature = '';
   normalizeNewModelChoice();
   const model = newModels.find(item => item.model === newDraft?.model) || preferredNewModel();
   const signature = [newModels.map(item => `${item.model}:${item.displayName || ''}:${(item.supportedReasoningEfforts || []).join(',')}`).join('|'),
@@ -3828,7 +3861,7 @@ function questionPanelSignature(view, controlTurns, scope) {
     .filter(item => item?.questions?.length || item?.type === 'userMessage')
     .map(item => [item.id, item.type, item.questions, item.pendingQuestionIds, item.submittingQuestionIds, item.questionReplyIds])]);
   const legacyTail = controlTurns.some(turn => (turn.items || []).some(item => item?.questions?.length && !Array.isArray(item.pendingQuestionIds))) ? (controlTurns.at(-1)?.viewKey || controlTurns.at(-1)?.id) : null;
-  return JSON.stringify([scope, (view.requests || []).filter(request => request.kind === 'userInput'), questions(controlTurns), legacyTail, view.unknownQuestionItemIds]);
+  return JSON.stringify([scope, view.id, view.requests || [], questions(controlTurns), legacyTail, view.unknownQuestionItemIds]);
 }
 function reconcileQuestionDraft(draft, questions) {
   draft.questionSchemas ||= new Map();
@@ -3932,7 +3965,11 @@ function showState(view, live = true, loadingPreview = false, immediateWork = nu
   // Keeping the actual form attached preserves the iOS keyboard, selection and
   // an in-flight IME composition. Refocusing a newly created input cannot do so.
   const preserveQuestions = !live && renderedQuestionPanel?.live === true && renderedQuestionPanel.scope === questionScope;
-  const reuseQuestions = preserveQuestions || (renderedQuestionPanel?.signature === questionSignature && renderedQuestionPanel.live === live);
+  // A history preview must not keep an actionable approval from the previous
+  // stream, but replacing an open answer editor would dismiss the iOS keyboard.
+  const reuseQuestions = preserveQuestions
+    ? ![...renderedQuestionPanel.cards.values()].some(record => record.kind === 'approval')
+    : renderedQuestionPanel?.signature === questionSignature && renderedQuestionPanel.live === live;
   const questionControls = reuseQuestions ? renderedQuestionPanel.controls : [];
   const questionCards = reuseQuestions ? renderedQuestionPanel.cards : new Map();
   const previousQuestionCards = renderedQuestionPanel?.scope === questionScope && renderedQuestionPanel.live ? renderedQuestionPanel.cards : null;
@@ -3942,13 +3979,14 @@ function showState(view, live = true, loadingPreview = false, immediateWork = nu
   };
   if (reuseQuestions) recoveryGuardedControls.push(...questionControls);
   let pendingQuestionCount = 0;
+  if (preserveQuestions && !reuseQuestions) for (const record of previousQuestionCards.values()) {
+    if (record.kind !== 'approval' && questionPanel.contains(record.card)) retainQuestionCard(record);
+  }
   const fileTargets = new Map();
-  if (live && Array.isArray(view.requests) && view.requests.length) {
+  if (live && !reuseQuestions && Array.isArray(view.requests)) {
     for (const request of view.requests) {
-      if (request.unsupported || !request.kind) { fragment.append(element('p', 'pending-request', '此任务有待处理请求，请在电脑上的 Codex 中查看并处理。')); continue; }
-      const card = element('div', request.kind === 'userInput' ? 'question-card' : 'pending-request');
-      if (request.kind === 'userInput') {
-        if (reuseQuestions) continue;
+      if (!request.unsupported && request.kind === 'userInput') {
+        const card = element('div', 'question-card');
         const cardKey = JSON.stringify(['request', request.id]), cardSignature = JSON.stringify(request.questions);
         const previousCard = previousQuestionCards?.get(cardKey);
         if (previousCard?.signature === cardSignature && questionPanel.contains(previousCard.card)) { retainQuestionCard(previousCard); continue; }
@@ -4014,13 +4052,29 @@ function showState(view, live = true, loadingPreview = false, immediateWork = nu
         continue;
       }
       {
-        const threadId = selectedId;
-        const approvalKey = JSON.stringify([currentDeviceId, threadId, request.id, request.kind]);
+        if (!questionLiveConfirmed) continue;
+        const threadId = selectedId, deviceId = currentDeviceId, scopeGeneration = historyScopeGeneration;
+        const cardKey = JSON.stringify(['approval', request.kind, request.id]);
+        if (questionCards.has(cardKey)) continue;
+        const signature = JSON.stringify(request);
+        const previous = previousQuestionCards?.get(cardKey);
+        if (previous?.signature === signature && questionPanel.contains(previous.card)) { retainQuestionCard(previous); continue; }
+        const card = element('div', 'pending-request');
+        const controls = [];
+        questionNodes.push(card); pendingQuestionCount++;
+        questionCards.set(cardKey, { key: cardKey, kind: 'approval', signature, card, controls });
+        if (request.unsupported || !['command', 'file'].includes(request.kind)) {
+          card.append(element('p', '', '此任务有待处理请求，请在电脑上的 Codex 中查看并处理。'));
+          continue;
+        }
+        const approvalKey = JSON.stringify([historyScope?.hostId, historyScope?.deviceId, deviceId, threadId, request.id, request.kind, request.turnId, request.itemId]);
         let draft = approvalDrafts.get(approvalKey);
         if (!draft) { draft = { pending: false, completed: false }; approvalDrafts.set(approvalKey, draft); }
         draft.card = card;
-        if (draft.completed) { card.append(element('p', '', draft.message)); fragment.append(card); continue; }
-        card.append(element('p', '', request.kind === 'command' ? `需要确认命令：${request.command}` : '需要确认文件变更'));
+        if (draft.completed) { card.append(element('p', '', draft.message)); continue; }
+        const canDecide = () => connected && questionLiveConfirmed && selectedId === threadId && currentDeviceId === deviceId &&
+          historyScopeGeneration === scopeGeneration && draft.card === card && questionPanel.contains(card) && !draft.pending && !draft.completed && !draft.uncertain;
+        card.append(element('p', 'item-text', request.kind === 'command' ? `需要确认命令：${request.command}` : '需要确认文件变更'));
         const actions = element('div', 'approval-actions');
         const decisions = Array.isArray(request.decisions) ? request.decisions : ['accept', 'decline'];
         const labels = { accept: decisions.includes('cancel') ? '允许一次' : '允许', decline: '拒绝', cancel: '拒绝并中断' };
@@ -4028,9 +4082,11 @@ function showState(view, live = true, loadingPreview = false, immediateWork = nu
           const label = labels[decision];
           const button = element('button', decision === 'accept' ? 'approval-accept' : 'approval-decline', label);
           button.type = 'button';
-          guardRecoveryControl(button, () => draft.pending || draft.completed || draft.uncertain);
+          guardRecoveryControl(button, () => !canDecide());
+          controls.push(recoveryGuardedControls.at(-1));
+          questionControls.push(recoveryGuardedControls.at(-1));
           button.addEventListener('click', async () => {
-            if (selectedId !== threadId || draft.pending || draft.completed || draft.uncertain || recoveryBlocksWrite()) return;
+            if (!canDecide() || recoveryBlocksWrite()) return;
             draft.pending = true; updateRecoveryGuardedControls();
             try {
               const response = await scopedFetch(`/api/threads/${encodeURIComponent(threadId)}/approvals`, { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ requestId: request.id, kind: request.kind, decision }) });
@@ -4043,8 +4099,8 @@ function showState(view, live = true, loadingPreview = false, immediateWork = nu
           actions.append(button);
         }
         card.append(actions);
+        if (draft.uncertain) card.append(element('p', 'list-error', '结果待确认，请查看电脑上的任务状态'));
       }
-      fragment.append(card);
     }
   }
   let hasLiveActivityHeading = false;
@@ -4496,7 +4552,7 @@ function showState(view, live = true, loadingPreview = false, immediateWork = nu
       if (next) next.before(card); else questionPanel.append(card);
     }
     questionPanel.hidden = pendingQuestionCount === 0;
-    renderedQuestionPanel = { signature: questionSignature, scope: questionScope, controls: questionControls, cards: questionCards, live };
+    renderedQuestionPanel = { signature: preserveQuestions ? null : questionSignature, scope: questionScope, controls: questionControls, cards: questionCards, live: live || preserveQuestions };
   }
   updateRecoveryGuardedControls();
   if (Number.isFinite(oldQuestionScroll)) questionPanel.scrollTop = oldQuestionScroll;

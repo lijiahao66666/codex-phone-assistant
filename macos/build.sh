@@ -51,6 +51,8 @@ ditto "$root/src" "$output/Contents/Resources/runtime/src"
 ditto "$root/public" "$output/Contents/Resources/runtime/public"
 ditto "$root/node_modules" "$output/Contents/Resources/runtime/node_modules"
 cp "$root/package.json" "$output/Contents/Resources/runtime/"
+install -m 755 "$root/macos/shared-cli" "$output/Contents/Resources/runtime/shared-cli"
+cp "$root/macos/shared-cli.mjs" "$output/Contents/Resources/runtime/"
 swiftc -target "${swift_arch}-apple-macosx${MACOSX_DEPLOYMENT_TARGET}" "$root/macos/CodexHub.swift" "$root/macos/UpdateConfiguration.swift" -o "$output/Contents/MacOS/CodexHub" -F "$output/Contents/Frameworks" -framework Sparkle -framework Cocoa -framework WebKit -Xlinker -rpath -Xlinker '@executable_path/../Frameworks'
 cc "$root/macos/validate-image.c" -o "$output/Contents/Resources/runtime/validate-image" -framework CoreFoundation -framework CoreGraphics -framework ImageIO
 cc "$root/macos/safe-media-open.c" -o "$output/Contents/Resources/runtime/safe-media-open"

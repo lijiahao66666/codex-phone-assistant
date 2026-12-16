@@ -143,7 +143,7 @@ export function createDesktopQueue({ owner, hostId, codexHome, journal, trace = 
       threadRuntimeStatus: { type: running ? 'active' : 'idle' },
       latestCollaborationMode: { settings: { model: row.model, reasoning_effort: row.reasoning_effort } } };
   }
-  return { prepare, startTurn, recover, enqueue, snapshot,
+  return { prepare, startTurn, recover, enqueue, snapshot, inspect,
     createSession: id => new QueueSession(id, { recover, enqueue, snapshot, nextRevision: () => ++revision }) };
 }
 

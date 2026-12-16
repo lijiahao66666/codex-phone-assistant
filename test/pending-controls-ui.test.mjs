@@ -43,6 +43,91 @@ async function fixture(handler) {
   return { nodes, requests, run, document, show(view, live = true) { run(`showState(${JSON.stringify({ id: threadId, runtimeStatus: 'idle', requests: [], turns: [], history: { complete: true }, ...view })},${live})`); }, find(selector) { return [...nodes.values(), run('questionPanel')].flatMap(descendants).find(node => selector.startsWith('.') && String(node.className || '').split(/\s+/).includes(selector.slice(1))); } };
 }
 
+test('command and file approvals stay above the composer, outside long history, and disappear on resolution', async () => {
+  const f = await fixture(), panel = f.run('questionPanel');
+  const command = { id: 'cmd', kind: 'command', command: 'pwd', decisions: ['accept', 'cancel'] };
+  const file = { id: 'change', kind: 'file' };
+  const turns = Array.from({ length: 45 }, (_, i) => ({ id: 'turn-' + i, status: 'completed', items: [{ type: 'userMessage', id: 'm-' + i, text: 'history ' + i }] }));
+  f.show({ turns });
+  f.show({ turns, requests: [command, file] });
+  assert.equal(panel.hidden, false);
+  assert.equal(panel.parentElement.children.at(panel.parentElement.children.indexOf(panel) + 1), f.nodes.get('.composer'));
+  assert.equal(f.run('turns').querySelector('.pending-request'), null);
+  const cards = panel.querySelectorAll('.pending-request');
+  assert.equal(cards.length, 2);
+  assert.match(cards[0].children[0].textContent, /pwd/);
+  assert.match(cards[1].children[0].textContent, /文件变更/);
+  const cancel = cards[0].querySelector('.approval-decline');
+  cancel.focus();
+  f.show({ turns: turns.slice(-3), requests: [command, file] });
+  f.show({ turns, requests: [command] });
+  assert.equal(panel.querySelectorAll('.pending-request').length, 1);
+  assert.equal(panel.querySelector('.approval-decline'), cancel);
+  assert.equal(f.document.activeElement, cancel);
+  f.show({ turns });
+  assert.equal(panel.hidden, true);
+  await cancel.listeners.click();
+  assert.equal(f.requests.some(r => r.url.endsWith('/approvals')), false);
+});
+
+test('history previews remove approval actions while preserving an in-progress answer and its focus', async () => {
+  const f = await fixture(), panel = f.run('questionPanel');
+  const question = { id: 'q', kind: 'userInput', questions: [{ id: 'name', question: 'Answer', options: [] }] };
+  const approval = { id: 'cmd', kind: 'command', command: 'pwd' };
+  const view = { requests: [approval, question] };
+  f.show(view);
+  const input = f.find('.user-input-text'), stale = f.find('.approval-decline');
+  input.value = '输入中'; input.listeners.input(); input.focus();
+  f.show(view, false);
+  f.show({}, false);
+  assert.equal(f.find('.approval-decline'), undefined);
+  await stale.listeners.click();
+  f.show(view);
+  assert.equal(f.find('.user-input-text'), input);
+  assert.equal(input.value, '输入中');
+  assert.equal(f.document.activeElement, input);
+  assert.equal(panel.querySelectorAll('.pending-request').length, 1);
+  await stale.listeners.click();
+  assert.equal(f.requests.some(r => r.url.endsWith('/approvals')), false);
+  await f.find('.approval-decline').listeners.click();
+  assert.equal(f.requests.filter(r => r.url.endsWith('/approvals')).length, 1);
+});
+
+test('an approval event cannot cross devices or be replayed after changing conversations', async () => {
+  const f = await fixture();
+  const view = { requests: [{ id: 'same-id', kind: 'command', command: 'pwd' }] };
+  f.show(view);
+  const old = f.find('.approval-decline');
+  f.run('selectedId=null; clearConversation()');
+  f.run(`selectedId='${threadId}'; connected=true`);
+  f.show(view);
+  await old.listeners.click();
+  f.run('connected=false;updateComposer()');
+  const current = f.find('.approval-decline');
+  assert.equal(current.disabled, true);
+  await current.listeners.click();
+  f.run("resetHistoryScope();currentDeviceId='other';historyScope={hostId:'host',deviceId:'other'};connected=true");
+  f.show(view);
+  await current.listeners.click();
+  assert.equal(f.requests.some(r => r.url.endsWith('/approvals')), false);
+});
+
+test('late approval completion cannot overwrite a different request reusing its numeric ID', async () => {
+  let finish;
+  const f = await fixture(url => url.endsWith('/approvals') ? new Promise(resolve => { finish = () => resolve(response()); }) : undefined);
+  const first = { id: 4, kind: 'command', turnId: 'first', itemId: 'one', command: 'pwd' };
+  const next = { ...first, turnId: 'next', itemId: 'two', command: 'echo next' };
+  f.show({ requests: [first] });
+  const pending = f.find('.approval-decline').listeners.click();
+  f.show({ requests: [next] });
+  const button = f.find('.approval-decline');
+  finish(); await pending;
+  assert.equal(button.disabled, false);
+  assert.equal(button.isConnected, true);
+  assert.equal(f.find('.approval-decline'), button);
+  assert.match(f.find('.pending-request').children[0].textContent, /echo next/);
+});
+
 test('live approval submits one decision while pending and history never exposes its buttons', async () => {
   let release;
   const f = await fixture(url => url.endsWith('/approvals') ? new Promise(resolve => { release = () => resolve(response()); }) : undefined);

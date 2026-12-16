@@ -6,6 +6,42 @@ const qr = document.querySelector('#qr');
 const expiry = document.querySelector('#expiry');
 const requests = document.querySelector('#requests');
 const phoneConnection = document.querySelector('#phone-connection');
+// Only the local Mac window has this bridge. The web panel has no restart API.
+const desktop = window.webkit?.messageHandlers?.desktopAction;
+if (desktop) {
+  const note = document.querySelector('#startup-note');
+  const title = document.querySelector('#startup-title');
+  const description = document.querySelector('#startup-description');
+  const action = document.querySelector('#desktop-action');
+  const messages = {
+    unavailable: ['共享模式暂不可用', '请重新打开手机助手。'],
+    missing: ['未找到支持共享模式的 ChatGPT', '请将最新版 ChatGPT 安装到“应用程序”文件夹。'],
+    multiple: ['请检查已打开的 ChatGPT', '请退出其他副本，只保留“应用程序”里的 ChatGPT。'],
+    starting: ['正在打开 ChatGPT…'],
+    checking: ['正在连接 ChatGPT…'],
+    connected: ['已连接 ChatGPT · 共享模式', '手机操作不会重启 ChatGPT。'],
+    queue: ['重启 ChatGPT 可启用共享模式', '手机操作不会重启 ChatGPT。你仍可收发消息，建议等任务完成后再重启。', 'restart'],
+    sharingFailed: ['未能连接共享模式', '仍可用手机收发消息。请等任务完成后，再从这里重启 ChatGPT。', 'restart'],
+    stopping: ['正在等待 ChatGPT 退出…', '如有提示，请在 ChatGPT 中确认退出。'],
+    stopped: ['ChatGPT 已退出', '请从这里打开 ChatGPT，启用共享模式。', 'open'],
+    startFailed: ['未能打开 ChatGPT', '请确认 ChatGPT 可以正常打开，再试一次。', 'open'],
+    stopFailed: ['ChatGPT 尚未退出', '请先在 ChatGPT 中检查正在运行的任务和退出提示。', 'restart'],
+  };
+  let command;
+  window.showDesktopStatus = state => {
+    const [heading, detail, next] = messages[state] || messages.unavailable;
+    title.textContent = heading;
+    description.textContent = detail || '';
+    description.hidden = !detail;
+    command = next;
+    action.hidden = !next;
+    action.textContent = next === 'restart' ? '重新启动 ChatGPT' : '打开 ChatGPT';
+    note.hidden = false;
+  };
+  action.addEventListener('click', event => {
+    if (event.isTrusted && command) desktop.postMessage(command);
+  });
+}
 let devicesTimer, devicesGeneration = 0;
 let expiryTimer, pollTimer, pollGeneration = 0, pollSequence = 0;
 const deciding = new Set();

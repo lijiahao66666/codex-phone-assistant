@@ -1,3 +1,5 @@
+import { EventEmitter } from 'node:events';
+import { watchSharedDesktop } from './desktop/shared-link.mjs';
 import { access } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -29,6 +31,22 @@ if (process.env.HUB_IMAGE_PREVIEW === '1') {
     await access(fileURLToPath(new URL('../safe-media-open', import.meta.url)));
   } catch { imagePreview = null; console.error('图片预览不可用，文字聊天不受影响。'); }
 }
+const sharedLink = new EventEmitter();
+sharedLink.current = null;
+let reported;
+function reportDesktop(client) {
+  const ready = Boolean(client && !client.closed);
+  if (ready === reported) return;
+  reported = ready;
+  console.log('SHARED_READY=' + Number(ready));
+}
+sharedLink.on('selected', reportDesktop);
+const sharedWatcher = process.platform === 'darwin' && process.env.CODEX_PHONE_SHARED_DIR
+  ? watchSharedDesktop(process.env.CODEX_PHONE_SHARED_DIR, client => {
+    sharedLink.current = client;
+    sharedLink.emit('change');
+    if (!connector || !client) reportDesktop(client);
+  }) : null;
 function startConnector() {
   if (connector || stopping || stopChecking) return Promise.resolve();
   if (startPromise) return startPromise;
@@ -36,7 +54,9 @@ function startConnector() {
   return startPromise;
 }
 async function startConnectorOnce() {
-  const next = await createPairedDesktopConnector({ credentialPath: configPath, imagePreview, imageUpload: process.env.HUB_IMAGE_UPLOAD === '1',
+  const next = await createPairedDesktopConnector({ credentialPath: configPath, imagePreview,
+    ...(process.platform === 'darwin' && process.env.CODEX_PHONE_SHARED_DIR ? { sharedLink } : {}),
+    imageUpload: process.env.HUB_IMAGE_UPLOAD === '1',
     async createOwnerRouter(hostId) {
       try { ownerRuntime = await createOwnerRuntime({ hostId }); return ownerRuntime.router; }
       catch { console.error('新聊天服务不可用，已有桌面聊天仍可查看。'); return undefined; }
@@ -89,5 +109,5 @@ async function stop() {
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
   const deadline = setTimeout(() => process.exit(0), 5000);
   deadline.unref();
-  void stop().finally(() => { clearTimeout(deadline); process.exit(0); });
+  void stop().finally(() => { void sharedWatcher?.close(); clearTimeout(deadline); process.exit(0); });
 });

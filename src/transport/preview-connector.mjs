@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { confirmedUserOperation } from '../desktop/confirmed-user-operation.mjs';
 import { WebSocket } from 'ws';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createSharedSessions } from '../desktop/shared-session.mjs';
+import { sharedMonitorOptions } from '../notifications/shared-monitor.mjs';
 import { DesktopSession } from '../desktop/session.mjs';
 import { trace as productionTrace } from '../desktop/diagnostics.mjs';
 import { createStreamDiagnostics } from '../common/stream-diagnostics.mjs';
@@ -141,7 +143,7 @@ export async function populateThreadStatuses({ sidebarStatus, statusPriorities, 
 }
 
 // Only one authenticated relay is configured; no arbitrary local HTTP proxying.
-export function createPreviewConnector({ url, secret, hostId, ownerRouter, modelRequest, modelJournal, imageUpload = false, imagePreview = null, uploadRoot = join(homedir(), '.codex', 'phone-uploads'), createUploadContext, imageValidator, filePreviewHelper, sidebarStatusForTests, threadListChangesForTests, schedulerLimitForTests, onSidebarRetryForTests, yieldAfterClaimsForTests, createNotificationMonitorForTests, navigateDesktopUnreadForTests, searchAuthorizeForTests, readSearchUnreadForTests, openDesktopThreadForTests, traceForTests, createSession = o => new DesktopSession(o), listThreads = listDesktopThreads, readHistory = readRolloutHistory, canRecoverHistory = readHistory === readRolloutHistory ? isRecoverableHistoryThread : async (id, options) => (await readHistory(id, options))?.id === id, recordedHistoryPager, retryMs = 2000, heartbeatTimeoutMs = 55000, allowInsecureForTests = false }) {
+export function createPreviewConnector({ url, secret, hostId, ownerRouter, sharedClient, modelRequest, modelJournal, imageUpload = false, imagePreview = null, uploadRoot = join(homedir(), '.codex', 'phone-uploads'), createUploadContext, imageValidator, filePreviewHelper, sidebarStatusForTests, threadListChangesForTests, schedulerLimitForTests, onSidebarRetryForTests, yieldAfterClaimsForTests, createNotificationMonitorForTests, navigateDesktopUnreadForTests, searchAuthorizeForTests, readSearchUnreadForTests, openDesktopThreadForTests, traceForTests, createSession = o => new DesktopSession(o), listThreads = listDesktopThreads, readHistory = readRolloutHistory, canRecoverHistory = readHistory === readRolloutHistory ? isRecoverableHistoryThread : async (id, options) => (await readHistory(id, options))?.id === id, recordedHistoryPager, retryMs = 2000, heartbeatTimeoutMs = 55000, allowInsecureForTests = false }) {
   const target = new URL(url);
   if ((target.protocol !== 'wss:' && !(allowInsecureForTests && target.protocol === 'ws:' && target.hostname === '127.0.0.1')) || target.pathname !== '/connector' || target.search || target.hash || target.username || target.password) throw new Error('WSS connector URL required');
   if (typeof secret !== 'string' || Buffer.byteLength(secret) < 32) throw new Error('Connector secret must be at least 32 bytes');
@@ -203,7 +205,13 @@ export function createPreviewConnector({ url, secret, hostId, ownerRouter, model
     } finally { if (desktopNavigationWaiting === waiter) desktopNavigationWaiting = null; }
   }
   function releaseDesktopNavigation(token) { if (token && desktopNavigationPending === token) desktopNavigationPending = null; }
-  const models = modelRequest ? createModelService({ request: modelRequest, writes, journal: modelJournal, hostId, ...(allowInsecureForTests ? {} : { createObserver: id => createSession({ conversationId: id, hostId: 'local' }) }), sessionFor: (deviceId, id) => [...streams.values()].find(s => s.status === 'ready' && s.value?.id === id && s.uploadDeviceId === deviceId) }) : null;
+  const shared = sharedClient && ownerRouter?.desktopQueue
+    ? createSharedSessions({ owner: { client: sharedClient }, queue: ownerRouter.desktopQueue }) : null;
+  const queueOnly = ownerRouter?.desktopQueue && !shared;
+  const monitorOptions = shared ? sharedMonitorOptions(sharedClient, shared, ownerRouter.desktopQueue) : {};
+  if (shared) createSession = ({ conversationId }) => shared.createSession(conversationId);
+  const catalogRequest = shared ? (method, params) => sharedClient.request(method, params) : modelRequest;
+  const models = modelRequest ? createModelService({ request: catalogRequest, writes, journal: modelJournal, hostId, ...(allowInsecureForTests && !shared ? {} : { createObserver: id => createSession({ conversationId: id, hostId: 'local' }) }), sessionFor: (deviceId, id) => [...streams.values()].find(s => s.status === 'ready' && s.value?.id === id && s.uploadDeviceId === deviceId) }) : null;
   const recoveryLocked = id => {
     try { return ownerRouter ? ownerRouter.isRecoveryLocked(id) !== false : false; }
     catch { return true; }
@@ -270,7 +278,7 @@ export function createPreviewConnector({ url, secret, hostId, ownerRouter, model
     const deviceCleanups = new Map(), deviceTransitions = new Map(), deviceEpochs = new Map();
     const uploads = new Map(), staged = new Map(), revoked = new Set(), inflightUploads = new Map(), readRequests = new Map(), writeReplies = new Map(), pendingClaims = new Set(), sidebarStreams = new Map();
     let notificationMonitor;
-    const activityObserver = createActivityObserver({ list: () => listAllThreads(listAuthorizedThreads), listThreads: listAuthorizedThreads, createSession, sharedMonitor: () => notificationMonitor });
+    const activityObserver = createActivityObserver({ list: () => listAllThreads(listAuthorizedThreads), listThreads: listAuthorizedThreads, createSession, ...(shared ? { createMonitor: options => new TaskNotificationMonitor({ ...options, ...monitorOptions }) } : {}), sharedMonitor: () => notificationMonitor });
     let currentUploadContext;
     const uploadsBusy = () => {
       if (!currentUploadContext) return uploads.size > 0 || staged.size > 0;
@@ -391,13 +399,13 @@ export function createPreviewConnector({ url, secret, hostId, ownerRouter, model
       try {
       if (msg.type === 'flow-probe') {
         // Queue-only sessions cannot observe the IPC notifications or read receipts.
-        const nativeFeatures = ownerRouter?.desktopQueue ? {} : { taskNotifications: 1, desktopNotificationRead: 1, desktopUnreadOpen: 1, desktopOpen: 1 };
+        const nativeFeatures = shared ? { taskNotifications: 1 } : queueOnly ? {} : { taskNotifications: 1, desktopNotificationRead: 1, desktopUnreadOpen: 1, desktopOpen: 1 };
         send({ type: 'capabilities', uiProtocol: 1, streamFlow: 2, ...nativeFeatures, activity: 1, ...(threadSearch ? { threadSearch: 1 } : {}), ...(imageUpload ? { uploadChunkBytes: 524288, uploadConcurrency: 2 } : {}) }, connection);
         return;
       }
       if (msg.type === 'notification-settings') {
-        if (!ownerRouter?.desktopQueue && msg.enabled === true && !notificationMonitor && connection === ws && !shuttingDown) {
-          notificationMonitor = (createNotificationMonitorForTests || (options => new TaskNotificationMonitor(options)))({ createSession, listThreads: listAuthorizedThreads,
+        if (!queueOnly && msg.enabled === true && !notificationMonitor && connection === ws && !shuttingDown) {
+          notificationMonitor = (createNotificationMonitorForTests || (options => new TaskNotificationMonitor(options)))({ createSession, ...monitorOptions, listThreads: listAuthorizedThreads,
             onEvent: event => { if (connection === ws && !shuttingDown) send({ type: 'task-notification', event }, connection); },
             // Desktop reads do not acknowledge the phone's independent unread
             // state. Resolved questions and approvals still clear their cards.
@@ -821,7 +829,7 @@ export function createPreviewConnector({ url, secret, hostId, ownerRouter, model
         if (!models || !modelJournal || typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id) || typeof msg.operationId !== 'string' || !/^[0-9a-f-]{36}$/i.test(msg.operationId) || revoked.has(msg.deviceId) || ![...streams.values()].some(s => s.conversationId === id && s.uploadDeviceId === msg.deviceId)) return answer('unavailable');
         try { return answer(models.cancelPrepared(id, msg.operationId) ? 'accepted' : 'unavailable'); } catch { return answer('unavailable'); }
       }
-      if (ownerRouter?.desktopQueue && ['model', 'mode', 'stop', 'approve', 'user-input'].includes(msg.type)) {
+      if (queueOnly && ['model', 'mode', 'stop', 'approve', 'user-input'].includes(msg.type)) {
         // The shared queue accepts user input only. It grants no authority
         // over settings, interruption, approvals or outstanding requests.
         return beginWrite(msg)('unavailable');
@@ -1049,7 +1057,7 @@ export function createPreviewConnector({ url, secret, hostId, ownerRouter, model
       // Version 3 clients understand keyed history windows; never stream their
       // entire loaded desktop history when a request omits the optional flag.
       const historyWindow = msg.historyWindow === true || msg.viewDelta === 3;
-      const session = ownerRouter?.desktopQueue?.createSession(m[1]) ?? createSession({ conversationId: m[1], hostId: 'local' });
+      const session = queueOnly ? ownerRouter.desktopQueue.createSession(m[1]) : createSession({ conversationId: m[1], hostId: 'local' });
       session.uploadDeviceId = msg.deviceId; session.historyWindow = historyWindow; session.lazyOutput = msg.lazyOutput === true && historyWindow; streams.set(msg.id, session);
       const connectionDiagnostic = session.connectionDiagnostic = createStreamDiagnostics(msg.id, entry => trace('stream', 'timing', entry));
       connectionDiagnostic.mark('open');
@@ -1198,7 +1206,7 @@ export function createPreviewConnector({ url, secret, hostId, ownerRouter, model
       session.on('state', event => {
         if (!streams.has(msg.id)) return;
         if (event.status === 'ready') connectionDiagnostic.mark('first-ready');
-        if (event.status === 'ready' && !ownerRouter?.desktopQueue) models?.observe({ deviceId: msg.deviceId, threadId: m[1], session });
+        if (event.status === 'ready' && !queueOnly) models?.observe({ deviceId: msg.deviceId, threadId: m[1], session });
         const wasUnavailable = latest?.status === 'unavailable';
         if (event.status !== 'ready' && wasUnavailable && historyLoading) return;
         clearImageTimer(msg.id);
@@ -1244,7 +1252,7 @@ export function createPreviewConnector({ url, secret, hostId, ownerRouter, model
     });
     ws.on('close', () => { activityObserver.close(); void detachNotificationMonitor()?.close(); trace('relay', 'close', {}); for (const id of sidebarStreams.keys()) removeSidebarStream(id); connectionScheduler.close(); for (const requests of [readRequests, writeReplies]) { for (const request of requests.values()) { request.cancelled = true; request.chunkStop?.(); } requests.clear(); } clearTimeout(heartbeat); statusPriorities.clear(); void sidebarStatus?.close(); imagePreview?.clear(); for (const operation of inflightUploads.values()) { operation.cancelled = true; clearTimeout(operation.timer); } inflightUploads.clear(); closeStreams(); void cleanupDevice().then(async () => { await Promise.all([...pendingClaims]); const ctx = await uploadContext?.catch(() => null); await ctx?.receiver.close(); await ctx?.store.close(); }).finally(() => uploadChecks.delete(uploadsBusy)); if (!stopped) timer = setTimeout(connect, retryMs); });
   }
-  return { start() { if (ws || stopped) throw new Error('Connector already started'); connect(); }, async beginShutdown() { if (shuttingDown || activeMutations || [...uploadChecks].some(check => check())) throw Object.assign(new Error('Connector writes are active'), { code: 'tasks-active' }); shuttingDown = true; try { if (ws?.readyState === WebSocket.OPEN) await scheduler?.drainControls(); } catch { shuttingDown = false; throw Object.assign(new Error('Connector replies could not be flushed'), { code: 'tasks-active' }); } }, cancelShutdown() { shuttingDown = false; }, async close() { stopped = true; observedOwner?.off?.('threadReleased', onThreadReleased); clearTimeout(timer); closeStreams(); await models?.close(); if (ws?.readyState === WebSocket.OPEN) await scheduler?.drainControls().catch(() => {}); if (ws && ws.readyState !== WebSocket.CLOSED) { await new Promise(resolve => { ws.once('close', resolve); ws.terminate(); }); } } };
+  return { start() { if (ws || stopped) throw new Error('Connector already started'); connect(); }, async beginShutdown() { if (shuttingDown || activeMutations || [...uploadChecks].some(check => check())) throw Object.assign(new Error('Connector writes are active'), { code: 'tasks-active' }); shuttingDown = true; try { if (ws?.readyState === WebSocket.OPEN) await scheduler?.drainControls(); } catch { shuttingDown = false; throw Object.assign(new Error('Connector replies could not be flushed'), { code: 'tasks-active' }); } }, cancelShutdown() { shuttingDown = false; }, async close() { stopped = true; observedOwner?.off?.('threadReleased', onThreadReleased); clearTimeout(timer); closeStreams(); await models?.close(); shared?.close(); if (ws?.readyState === WebSocket.OPEN) await scheduler?.drainControls().catch(() => {}); if (ws && ws.readyState !== WebSocket.CLOSED) { await new Promise(resolve => { ws.once('close', resolve); ws.terminate(); }); } } };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -93,6 +93,7 @@ test('the real helper signal handler exits despite busy state and reaps its app-
     ownerRuntime.router.journal.beginRecovery(${JSON.stringify(host)},'owned-thread','owned-attempt',ownerRuntime.router.recoveryExecution);
     ownerRuntime.router.journal.db.prepare("INSERT INTO model_writes VALUES (?,?,?,?,'unknown')").run(${JSON.stringify(host)},'model-thread','device','model');
     let stopping=false,stopChecking=false,startPromise,stopPromise;
+    const sharedWatcher = { close() { console.log("detached"); } };
     const panel={async close(){}},connector={beginShutdown(){throw new Error('must not ask task guard')},async close(){}};
     ${shutdownSource}
     console.log(JSON.stringify({writer:ownerRuntime.owner.client.child.pid}));
@@ -108,6 +109,7 @@ test('the real helper signal handler exits despite busy state and reaps its app-
     const exited = once(helper, 'exit'); helper.kill('SIGTERM');
     const [code, signal] = await exited;
     assert.equal(code, 0, stderr); assert.equal(signal, null);
+    assert.match(stdout, /detached/);
     assert.equal(stdout.includes('STOP_BLOCKED'), false);
     assert.equal(await readProcessStartIdentity(writerPid), null);
     journal = new CreationJournal(join(directory, 'creations.sqlite'));

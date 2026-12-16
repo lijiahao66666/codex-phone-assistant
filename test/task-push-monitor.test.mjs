@@ -899,3 +899,24 @@ test('switching native identity before the phone click cannot acknowledge a comp
     assert.equal(opened, 0); assert.equal(f.clears.length, 0);
   } finally { await f.monitor.close(); }
 });
+
+test('a quick follow-up that starts while an interruption is coalesced still notifies once', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = fixture({ coalesceMs: 250 });
+  try {
+    f.monitor.start(); await flush();
+    f.sessions[0].publish(state(threadId, turn('before')));
+    f.advance(10);
+    f.sessions[0].publish(state(threadId, turn('before', 'interrupted')));
+    f.advance(250);
+    t.mock.timers.tick(250);
+    f.rows[0].recency++;
+    await f.monitor.poll(); await flush();
+    const latest = { ...turn('after', 'completed'), turnStartedAtMs: 1794382000020 };
+    f.sessions.at(-1).publish(state(threadId, latest));
+    f.rows[0].recency++;
+    await f.monitor.poll(); await flush();
+    f.sessions.at(-1).publish(state(threadId, latest));
+    assert.deepEqual(f.events.map(e => e.kind), ['completed']);
+  } finally { await f.monitor.close(); }
+});
