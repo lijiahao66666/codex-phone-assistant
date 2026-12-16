@@ -4,8 +4,33 @@ using CodexPhone;
 // No desktop process is opened or closed by these checks.
 internal static class DesktopSharingChecks
 {
+    private static void CheckInstallations()
+    {
+        var temp = Directory.CreateTempSubdirectory("cpa-app-");
+        try {
+            string Layout(string name, params string[] entries) {
+                var root = temp.CreateSubdirectory(name);
+                var resources = root.CreateSubdirectory("resources");
+                File.WriteAllText(Path.Combine(resources.FullName, "app.asar"), "");
+                File.WriteAllText(Path.Combine(resources.FullName, "codex.exe"), "");
+                foreach (var file in entries) File.WriteAllText(Path.Combine(root.FullName, file), "");
+                return root.FullName;
+            }
+            var unified = Layout("unified", "ChatGPT.exe", "Codex.exe");
+            var legacy = Layout("legacy", "Codex.exe");
+            var other = Layout("other", "ChatGPT.exe");
+            if (WindowsDesktop.InstalledCandidates([unified, unified]).Single() != Path.Combine(unified, "ChatGPT.exe"))
+                throw new Exception("Duplicate desktop launcher");
+            if (WindowsDesktop.InstalledCandidates([legacy]).Single() != Path.Combine(legacy, "Codex.exe"))
+                throw new Exception("Legacy installation lost");
+            if (WindowsDesktop.InstalledCandidates([unified, other]).Count() != 2)
+                throw new Exception("Ambiguous desktop installations collapsed");
+        } finally { temp.Delete(true); }
+    }
+
     internal static void Run()
     {
+        CheckInstallations();
         long now = 0;
         int launches = 0, exits = 0;
         bool allowExit = true;

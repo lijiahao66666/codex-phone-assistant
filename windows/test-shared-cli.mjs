@@ -25,6 +25,7 @@ test('shared CLI accepts a desktop and two sequential subscribers in an empty ho
   const home = join(root, 'home');
   await mkdir(home);
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  await copyFile(new URL('./Shell/WindowsDesktop.cs', import.meta.url), join(root, 'WindowsDesktop.cs'));
   await copyFile(new URL('./Shell/DesktopSharing.cs', import.meta.url), join(root, 'DesktopSharing.cs'));
   await copyFile(new URL('./tests/DesktopSharingChecks.cs', import.meta.url), join(root, 'DesktopSharingChecks.cs'));
   await copyFile(new URL('./Shell/SharedCli.cs', import.meta.url), join(root, 'SharedCli.cs'));

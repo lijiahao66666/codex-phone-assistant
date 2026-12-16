@@ -69,8 +69,19 @@ internal sealed record WindowsDesktop(string Exe, string Cli, string PipeName)
                 }
             }
         } catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception or IOException) {}
-        return roots.SelectMany(root => Names.Select(name => Path.Combine(root, name + ".exe")))
-            .Where(path => Resolve(path) != null).Distinct(Paths);
+        return InstalledCandidates(roots);
+    }
+
+    // The unified OpenAI.Codex package includes both its ChatGPT entry
+    // point and a Codex compatibility launcher. They share one resources
+    // directory. Keep distinct installation roots ambiguous.
+    internal static IEnumerable<string> InstalledCandidates(IEnumerable<string> roots)
+    {
+        foreach (var root in roots.Distinct(Paths)) {
+            var primary = Path.Combine(root, "ChatGPT.exe");
+            var candidate = File.Exists(primary) ? primary : Path.Combine(root, "Codex.exe");
+            if (Resolve(candidate) != null) yield return candidate;
+        }
     }
 
     public static WindowsDesktop? Find()
