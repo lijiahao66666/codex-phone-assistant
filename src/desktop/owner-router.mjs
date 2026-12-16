@@ -239,7 +239,7 @@ export class OwnerRouter {
     const record = this.journal.begin(this.hostId, deviceId, requestId, projectId, boundDigest);
     if (!record.created) {
       if (record.phase === 'prepared') {
-        await this.createdThreadOwner?.prepare(record.threadId, { title });
+        await this.createdThreadOwner?.prepare(record.threadId, { title, model, effort });
         return { threadId: record.threadId };
       }
       throw Object.assign(unavailable(record.threadId ? 'start-unknown' : 'create-unknown'), { threadId: record.threadId });
@@ -248,7 +248,7 @@ export class OwnerRouter {
     if (!thread?.id) throw unavailable('create-unknown');
     this.journal.transition(this.hostId, deviceId, requestId, 'creating', 'prepared', thread.id);
     if (this.closed || isCancelled()) throw Object.assign(unavailable('start-unknown'), { threadId: thread.id });
-    await this.createdThreadOwner?.prepare(thread.id, { title });
+    await this.createdThreadOwner?.prepare(thread.id, { title, model, effort });
     return { threadId: thread.id };
   }
 

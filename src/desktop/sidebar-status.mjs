@@ -1,15 +1,19 @@
+import { createActiveChatReader } from './active-chat-turns.mjs';
 import { DesktopIpc } from './ipc.mjs';
 import { SidebarProjection } from './sidebar-projection.mjs';
 import { EventEmitter } from 'node:events';
 
 // One shared, bounded observer for the visible recent list; it never writes.
 export class SidebarStatus extends EventEmitter {
-  constructor({ createClient = () => new DesktopIpc({ timeout: 3000, followerSource: 'codex-phone-sidebar' }), concurrency = 2, discoveryConcurrency = 8, idleMs = 30000, retryMs = 5000, sizeRetryMs = 60000, snapshotMs = 5000, ownerCheckMs = 30000, retainActiveMs = 30000, maxRetained = 8 } = {}) {
+  constructor({ createClient = () => new DesktopIpc({ timeout: 3000, followerSource: 'codex-phone-sidebar' }), concurrency = 2, discoveryConcurrency = 8, idleMs = 30000, retryMs = 5000, sizeRetryMs = 60000, snapshotMs = 5000, ownerCheckMs = 30000, retainActiveMs = 30000, maxRetained = 8, readActive = createActiveChatReader() } = {}) {
     super();
     this.createClient = createClient; this.concurrency = concurrency; this.idleMs = idleMs; this.retryMs = retryMs; this.sizeRetryMs = sizeRetryMs; this.snapshotMs = snapshotMs; this.ownerCheckMs = ownerCheckMs;
     this.entries = new Map(); this.generation = 0; this.client = null; this.connecting = null; this.retryAt = 0;
     this.retainActiveMs = retainActiveMs; this.maxRetained = maxRetained; this.retained = new Map();
     this.discoveryConcurrency = discoveryConcurrency;
+    this.readActive = readActive;
+    this.recordedActive = new Set();
+    this.recordedEnded = new Set();
   }
   async update(ids, excluded = new Set(), { renewIdle = true } = {}) {
     if (renewIdle) {
@@ -101,11 +105,27 @@ export class SidebarStatus extends EventEmitter {
       entry.grant(); entry.grant = null;
     }
   }
-  async updateAndWait(ids, maxWaitMs = 750, excluded = new Set()) {
+  refreshActive() {
+    const previous = this.recordedActive;
+    const next = this.client || !this.allowed?.size ? new Set() : this.readActive(this.allowed);
+    if (next.size === previous.size && [...next].every(id => previous.has(id))) return;
+    // Include a final unknown for departed tasks so clients discard an earlier
+    // active marker, even when a collapsed project is outside the visible slots.
+    this.recordedEnded = new Set([...previous].filter(id => this.allowed?.has(id) && !next.has(id)));
+    this.recordedActive = next;
+    this.emit('change');
+  }
+  async updateAndWait(ids, maxWaitMs = 750, excluded = new Set(), allowed) {
+    this.allowed = allowed;
+    if (allowed?.size && !this.activeTimer) {
+      this.activeTimer = setInterval(() => this.refreshActive(), 1500);
+      this.activeTimer.unref?.();
+    }
+    const generation = this.generation;
     let timer;
     const work = this.update(ids, excluded).then(() => Promise.all(ids.map(id => this.entries.get(id)?.initial))).catch(() => {});
     try { await Promise.race([work, new Promise(resolve => { timer = setTimeout(resolve, maxWaitMs); })]); }
-    finally { clearTimeout(timer); }
+    finally { clearTimeout(timer); if (generation === this.generation) this.refreshActive(); }
   }
   scheduleOwnerCheck(id, entry, client) {
     entry.ownerTimer = setTimeout(async () => {
@@ -137,10 +157,19 @@ export class SidebarStatus extends EventEmitter {
     this.fail(id, entry, 0);
     return true;
   }
-  get(id) { const status = this.entries.get(id)?.status; return status === 'active' || status === 'idle' ? status : 'unknown'; }
-  snapshot() { return Object.fromEntries([...(this.desired ?? [])].map(id => [id, this.get(id)])); }
+  get(id) {
+    const status = this.entries.get(id)?.status;
+    if (status === 'active' || status === 'idle') return status;
+    return this.recordedActive.has(id) && this.allowed?.has(id) ? 'active' : 'unknown';
+  }
+  snapshot() {
+    const ids = new Set([...this.recordedActive, ...this.recordedEnded, ...(this.desired ?? [])]);
+    return Object.fromEntries([...ids].filter(id => !this.allowed || this.allowed.has(id)).slice(0, 1024).map(id => [id, this.get(id)]));
+  }
   clearEntries() { const hadEntries = this.entries.size > 0; for (const timer of this.retained.values()) clearTimeout(timer); this.retained.clear(); for (const entry of this.entries.values()) { entry.cancelWait?.(new Error('cancelled')); entry.settleInitial(); clearTimeout(entry.timer); clearTimeout(entry.ownerTimer); clearTimeout(entry.retryTimer); entry.off?.(); } this.entries.clear(); if (hadEntries) this.emit('change'); }
   async close() {
+    clearInterval(this.activeTimer); this.activeTimer = null; this.allowed = null;
+    this.recordedActive.clear(); this.recordedEnded.clear();
     for (const timer of this.retained.values()) clearTimeout(timer); this.retained.clear();
     ++this.generation; clearTimeout(this.idleTimer); clearTimeout(this.reconnectTimer); this.connecting = null; this.clearEntries(); this.desired = new Set(); this.retryAt = 0;
     const client = this.client; this.client = null; if (client) await client.close();

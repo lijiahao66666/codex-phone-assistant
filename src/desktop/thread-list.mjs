@@ -1,11 +1,12 @@
 import { DatabaseSync } from 'node:sqlite';
-import { readFile, stat } from 'node:fs/promises';
+import { stat } from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { pathKey, sameOrInside } from '../common/path-utils.mjs';
 import { projectDesktopReadState } from './read-state.mjs';
+import { projectStateStamp, readProjectState } from './project-state.mjs';
 
 // Check the index version, not the complete list. Keep the same read-only
 // connection: SQLite data_version is only comparable on one connection.
@@ -37,12 +38,10 @@ export class ThreadListChanges extends EventEmitter {
         if (this.databaseVersion !== undefined && version !== this.databaseVersion) changed = true;
         this.databaseVersion = version;
         this.dirty ||= changed;
-        const statePath = join(this.codexHome, '.codex-global-state.json');
-        const stateInfo = await stat(statePath);
+        const stamp = await projectStateStamp(this.codexHome);
         if (generation !== this.generation) return;
-        const stamp = `${stateInfo.ino}:${stateInfo.mtimeMs}:${stateInfo.size}`;
         if (stamp !== this.stateStamp) {
-          const state = JSON.parse(await readFile(statePath, 'utf8'));
+          const state = await readProjectState(this.codexHome, { includeUi: true });
           if (generation !== this.generation) return;
           const ui = state['electron-persisted-atom-state'] || {};
           const signature = JSON.stringify([state['local-projects'], state['thread-project-assignments'], state['project-order'],
@@ -68,7 +67,7 @@ export class ThreadListChanges extends EventEmitter {
 export async function listDesktopThreads({ codexHome = join(homedir(), '.codex'), limit = 200, before = null, includeRecency = false, phoneThreadIds = [] } = {}) {
   if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new TypeError('invalid limit');
   if (before !== null && (!before || !Number.isSafeInteger(before.recency) || typeof before.id !== 'string')) throw new TypeError('invalid cursor');
-  const state = JSON.parse(await readFile(join(codexHome, '.codex-global-state.json'), 'utf8'));
+  const state = await readProjectState(codexHome, { includeUi: true });
   const db = new DatabaseSync(join(codexHome, 'state_5.sqlite'), { readOnly: true });
   let rows;
   try {

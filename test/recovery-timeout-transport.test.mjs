@@ -124,6 +124,11 @@ async function fixture({ recoveryResponseTimeoutMs, requestTimeoutMs, discovery 
     isCancelled: () => isCancelled(),
     list: () => fetch(base + '/api/threads', { headers: { cookie, 'sec-fetch-site': 'same-origin' } }),
     recover: (requestId, signal) => post(`/api/threads/${threadId}/recover`, { requestId }, { headers: { cookie }, signal }),
+    async check(requestId) {
+      const result = await fetch(base + `/api/threads/${threadId}/recovery-attempt/${requestId}`, { headers: { cookie, 'sec-fetch-site': 'same-origin' } });
+      assert.equal(result.status, 200);
+      return result.json();
+    },
     attempt: requestId => journal.recoveryAttempt(host.hostId, phone.deviceId, threadId, requestId),
     async close() {
       for (const extra of extraStreams) { extra.controller.abort(); await extra.response.body.cancel().catch(() => {}); }
@@ -134,6 +139,45 @@ async function fixture({ recoveryResponseTimeoutMs, requestTimeoutMs, discovery 
     },
   };
 }
+
+test('a native IPC failure settles an undispatched registration, never an in-flight route', { timeout: 5000 }, async () => {
+  const f = await fixture(), entered = deferred(), release = deferred(), request = randomUUID();
+  f.router.historicalThreadOwner = { async recover() {
+    entered.resolve(); await release.promise;
+    throw Object.assign(new Error('IPC unavailable'), { code: 'ECONNREFUSED' });
+  } };
+  try {
+    const response = f.recover(request);
+    await entered.promise;
+    assert.deepEqual(await f.check(request), { status: 'pending', locked: false, executionTracked: false });
+    release.resolve();
+    assert.equal((await response).status, 409);
+    assert.equal(f.attempt(request), 'rejected');
+    assert.equal((await f.check(request)).status, 'rejected');
+    assert.equal(f.resumes(), 0);
+  } finally { release.resolve(); await f.close(); }
+});
+
+test('a status query settles only a scoped orphan registration, preserving real writes and dispatches', { timeout: 5000 }, async () => {
+  const f = await fixture(), orphan = randomUUID(), dispatched = randomUUID(), other = randomUUID();
+  const { hostId, deviceId, threadId, journal } = f;
+  try {
+    journal.beginRecoveryAttempt(hostId, deviceId, threadId, orphan);
+    journal.beginRecoveryAttempt(hostId, other, threadId, other);
+    assert.equal((await f.check(other)).status, 'missing');
+    assert.equal(journal.recoveryAttempt(hostId, other, threadId, other), 'pending');
+    journal.beginRecoveryAttempt(hostId, deviceId, threadId, dispatched);
+    assert.equal(journal.dispatchRecovery(hostId, deviceId, threadId, dispatched), true);
+    assert.deepEqual(await f.check(orphan), { status: 'pending', locked: true, executionTracked: false });
+    assert.deepEqual(await f.check(dispatched), { status: 'pending', locked: true, executionTracked: false });
+    assert.equal(journal.endRecovery(hostId, threadId, dispatched), true);
+    assert.equal((await f.check(dispatched)).status, 'pending', 'dispatching is protected even without a persisted lock');
+    assert.equal((await f.check(orphan)).status, 'rejected');
+    assert.equal(f.attempt(orphan), 'rejected');
+    assert.equal(f.resumes(), 0);
+    assert.equal(f.sessionWakeups(), 0);
+  } finally { await f.close(); }
+});
 
 test('accepted recovery wakes a stale discovery across relay, connector and IPC', { timeout: 5000 }, async () => {
   const f = await fixture({ liveSession: true });

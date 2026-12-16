@@ -56,7 +56,7 @@ export function createRecordedHistoryPager({ codexHome = join(homedir(), '.codex
   }
 
   return {
-    read(threadId, { cursor = null, parentThreadId = null, scope = null, projectPath = null, phoneThreadIds = [], maxTurns = 3, maxItems = 100, maxBytes = 256 * 1024, maxSingleItemBytes = 4 * 1024 * 1024 } = {}) {
+    read(threadId, { cursor = null, parentThreadId = null, scope = null, projectPath = null, phoneThreadIds = [], maxTurns = 3, maxItems = 100, maxBytes = 256 * 1024, maxSingleItemBytes = 4 * 1024 * 1024, onRecentTurns } = {}) {
       const id = identity(threadId, parentThreadId, scope, projectPath);
       if (!Array.isArray(phoneThreadIds) || !phoneThreadIds.every(value => typeof value === 'string' && uuid.test(value))) throw new TypeError('Invalid phone thread authorization');
       if (!integer(maxTurns, 1, 50) || !integer(maxItems, 1, 1000) || !integer(maxBytes, 1024, 4 * 1024 * 1024) || !integer(maxSingleItemBytes, 1024, 8 * 1024 * 1024)) throw new TypeError('Invalid history page limits');
@@ -139,6 +139,12 @@ export function createRecordedHistoryPager({ codexHome = join(homedir(), '.codex
           } else { page.current = null; page.turnBefore = turn.rollout_ordinal; }
         }
         if (page.current === null && !turnQuery.get(threadId, page.turnBefore)) exhausted = true;
+        // In-process only. Queue sessions project these items with the same
+        // media guards as IPC sessions. Never include raw rows on the wire.
+        if (onRecentTurns && cursor === null) {
+          history.exec('COMMIT');
+          return onRecentTurns({ turns: rawTurns, metadata, exhausted, title: row.name || row.title || '' });
+        }
         const view = desktopView({ id: threadId, title: row.name || row.title || '', turns: rawTurns });
         for (const turn of view.turns) turn.itemsPagination = metadata.get(turn.id);
         const nextCursor = exhausted ? null : encode(page);

@@ -9,14 +9,15 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export async function openDesktopThread(threadId, {
   platform = process.platform,
   execute = execFile,
+  wakeQueued = false,
 } = {}) {
   if (typeof threadId !== 'string' || threadId.length !== 36 || !uuid.test(threadId)) {
     throw new TypeError('Invalid Desktop thread ID');
   }
-  const uri = `codex://threads/${threadId}`;
+  const uri = `codex://threads/${wakeQueued ? 'wake/' : ''}${threadId}`;
   const options = { shell: false, timeout: 15_000, windowsHide: true };
   if (platform === 'darwin') {
-    await execute('open', ['-g', uri], options);
+    await execute('open', wakeQueued ? ['-g', '-a', '/Applications/ChatGPT.app', uri] : ['-g', uri], options);
   } else if (platform === 'win32') {
     // Only the validated UUID enters this fixed script; no shell or arbitrary
     // user text is interpreted. Windows resolves the installed URI handler.

@@ -11,10 +11,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createPairRelay } from '../src/relay/server.mjs';
 import { createPreviewConnector } from '../src/transport/preview-connector.mjs';
 import { createRecordedHistoryPager } from '../src/desktop/recorded-history-page.mjs';
+import { SidebarStatus } from '../src/desktop/sidebar-status.mjs';
 import { StateChunkAssembler } from '../public/state-chunks.mjs';
 
 const thread = '11111111-1111-4111-8111-111111111111';
-async function fixture({ large = false, unavailableSession = false } = {}) {
+async function fixture({ large = false, unavailableSession = false, sidebar } = {}) {
   const home = await mkdtemp(join(tmpdir(), 'recorded-history-http-'));
   const state = new DatabaseSync(join(home, 'state_5.sqlite'));
   state.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, title TEXT, name TEXT, archived INTEGER, source TEXT, thread_source TEXT, cwd TEXT)');
@@ -49,6 +50,8 @@ async function fixture({ large = false, unavailableSession = false } = {}) {
   const phone = await pair();
   let sessionCount = 0, legacyReads = 0;
   const connector = createPreviewConnector({ url: `ws://127.0.0.1:${port}/connector`, hostId: host.hostId, secret: host.secret,
+    sidebarStatusForTests: sidebar,
+    listThreads: async () => ({ projects: [{ id: 'project', threads: [{ id: thread, title: 'Offline history' }] }], recent: [] }),
     recordedHistoryPager: createRecordedHistoryPager({ codexHome: home }), allowInsecureForTests: true,
     readHistory() { legacyReads++; throw new Error('Legacy scan should not run when indexed history is available'); },
     createSession() {
@@ -150,6 +153,41 @@ test('disconnecting chunked readers releases pending requests and permits subseq
   } finally { await f.close(); }
 });
 
+
+test('when IPC refuses the connection, an open history stream carries sidebar activity and its removal', { timeout: 10000 }, async () => {
+  let running = true;
+  const sidebar = new SidebarStatus({
+    readActive: allowed => new Set(running && allowed.has(thread) ? [thread] : []),
+    createClient: () => ({ async connect() { throw new Error('ECONNREFUSED'); }, async close() {} }),
+  });
+  const f = await fixture({ unavailableSession: true, sidebar });
+  const controller = new AbortController();
+  try {
+    const headers = f.requestHeaders(f.phone);
+    const list = await (await fetch(f.base + '/api/threads', { headers })).json();
+    assert.equal(list.projects[0].threads[0].status, 'active');
+    const response = await fetch(f.base + `/api/threads/${thread}/events`, {
+      headers: { ...headers, 'x-codex-history-window': '1', 'x-codex-sidebar-status': '1' },
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(6000)]),
+    });
+    let active = false, ended = false, history = false, buffer = '';
+    const decoder = new TextDecoder();
+    for await (const chunk of response.body) {
+      buffer += decoder.decode(chunk, { stream: true });
+      const frames = buffer.split('\n\n'); buffer = frames.pop();
+      for (const frame of frames) {
+        assert.ok(!frame.startsWith('event: state\n'));
+        if (frame.startsWith('event: history\n')) history = JSON.parse(frame.split('data: ')[1]).conversation.history.readOnly;
+        if (!frame.startsWith('event: sidebar-status\n')) continue;
+        const status = JSON.parse(frame.split('data: ')[1])[thread];
+        if (status === 'active') { active = true; running = false; sidebar.refreshActive(); }
+        if (active && status === 'unknown') ended = true;
+      }
+      if (ended && history) break;
+    }
+    assert.ok(active && ended && history);
+  } finally { controller.abort(); await f.close(); await sidebar.close(); }
+});
 
 test('unavailable live sessions show the newest indexed items without scanning the rollout', { timeout: 15000 }, async () => {
   const f = await fixture({ unavailableSession: true });

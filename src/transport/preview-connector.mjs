@@ -132,7 +132,7 @@ export async function populateThreadStatuses({ sidebarStatus, statusPriorities, 
   const observed = new Set([...streams.values()].filter(s => s.status === 'ready').map(s => s.value?.id));
   if (Array.isArray(visibleThreads) && visibleThreads.includes(handoverThread) && allowed.has(handoverThread)) observed.delete(handoverThread);
   const candidates = statusPriorities.select(deviceId, visibleThreads, allowed, statusCandidates, observed);
-  await sidebarStatus.updateAndWait(candidates, 750, observed);
+  await sidebarStatus.updateAndWait(candidates, 750, observed, allowed);
   for (const thread of threads) {
     const session = [...streams.values()].find(s => s.status === 'ready' && s.value?.id === thread.id);
     const status = session?.value?.threadRuntimeStatus?.type ?? sidebarStatus.get(thread.id);
@@ -389,9 +389,14 @@ export function createPreviewConnector({ url, secret, hostId, ownerRouter, model
       }
       if (mutation) activeMutations++;
       try {
-      if (msg.type === 'flow-probe') { send({ type: 'capabilities', uiProtocol: 1, streamFlow: 2, taskNotifications: 1, desktopNotificationRead: 1, desktopUnreadOpen: 1, desktopOpen: 1, activity: 1, ...(threadSearch ? { threadSearch: 1 } : {}), ...(imageUpload ? { uploadChunkBytes: 524288, uploadConcurrency: 2 } : {}) }, connection); return; }
+      if (msg.type === 'flow-probe') {
+        // Queue-only sessions cannot observe the IPC notifications or read receipts.
+        const nativeFeatures = ownerRouter?.desktopQueue ? {} : { taskNotifications: 1, desktopNotificationRead: 1, desktopUnreadOpen: 1, desktopOpen: 1 };
+        send({ type: 'capabilities', uiProtocol: 1, streamFlow: 2, ...nativeFeatures, activity: 1, ...(threadSearch ? { threadSearch: 1 } : {}), ...(imageUpload ? { uploadChunkBytes: 524288, uploadConcurrency: 2 } : {}) }, connection);
+        return;
+      }
       if (msg.type === 'notification-settings') {
-        if (msg.enabled === true && !notificationMonitor && connection === ws && !shuttingDown) {
+        if (!ownerRouter?.desktopQueue && msg.enabled === true && !notificationMonitor && connection === ws && !shuttingDown) {
           notificationMonitor = (createNotificationMonitorForTests || (options => new TaskNotificationMonitor(options)))({ createSession, listThreads: listAuthorizedThreads,
             onEvent: event => { if (connection === ws && !shuttingDown) send({ type: 'task-notification', event }, connection); },
             // Desktop reads do not acknowledge the phone's independent unread
@@ -513,6 +518,15 @@ export function createPreviewConnector({ url, secret, hostId, ownerRouter, model
         finally { writes.delete(id); releaseDesktopNavigation(navigation); }
         return;
       }
+      function rejectIdleRegistration(threadId, requestId) {
+        // The native Desktop route can fail before any app-server resume is
+        // dispatched. Old connectors left those registrations pending forever.
+        if (activeRecoveries.has(threadId) || writes.has(threadId) || ownerRouter.pending?.has(threadId)
+            || recoveryLocked(threadId) || ownerRouter.localOwner?.uncertainWrites
+            || ownerRouter.localOwner?.owner?.isThreadReleasing?.(threadId)
+            || ownerRouter.journal.threadWritePending(hostId, threadId)) return false;
+        return ownerRouter.journal.rejectUndispatchedRecovery(hostId, msg.deviceId, threadId, requestId);
+      }
       if (msg.type === 'recover-chat') {
         const recoveryStarted = performance.now();
         const request = { id: msg.id, deviceId: msg.deviceId, cancelled: false };
@@ -553,16 +567,19 @@ export function createPreviewConnector({ url, secret, hostId, ownerRouter, model
           }
         } catch (error) {
           trace('recover', 'failed', { thread: msg.conversationId, code: error?.code || null, message: String(error?.message || error).slice(0, 160), dispatched });
-          let noRecoveryWrite = false;
-          if (dispatched && ['owner-unknown', 'unavailable'].includes(error?.code)) {
-            try { noRecoveryWrite = ownerRouter.isRecoveryLocked(msg.conversationId) === false; } catch {}
-          }
-          if (registered && (!dispatched || noRecoveryWrite)) {
+          // The route has settled. Drop only this request's in-memory lease;
+          // the journal still protects any dispatched or uncertain write.
+          if (locked) { activeRecoveries.delete(msg.conversationId); writes.delete(msg.conversationId); locked = false; }
+          let noRecoveryWrite = !dispatched;
+          if (registered) {
             try {
-              if (!ownerRouter.journal.finishRecoveryAttempt(hostId, msg.deviceId, msg.conversationId, msg.requestId, 'rejected') && ownerRouter.journal.recoveryAttempt(hostId, msg.deviceId, msg.conversationId, msg.requestId) !== 'rejected') throw new Error('unknown');
-            } catch { noRecoveryWrite = false; dispatched = true; }
+              noRecoveryWrite = (!dispatched
+                ? ownerRouter.journal.finishRecoveryAttempt(hostId, msg.deviceId, msg.conversationId, msg.requestId, 'rejected')
+                : rejectIdleRegistration(msg.conversationId, msg.requestId))
+                || ownerRouter.journal.recoveryAttempt(hostId, msg.deviceId, msg.conversationId, msg.requestId) === 'rejected';
+            } catch { noRecoveryWrite = false; }
           }
-          if (!cancelled()) send({ type: 'response', id: msg.id, status: !dispatched || noRecoveryWrite ? 'unavailable' : 'unknown' }, connection, { request, cancellable: true });
+          if (!cancelled()) send({ type: 'response', id: msg.id, status: noRecoveryWrite ? 'unavailable' : 'unknown' }, connection, { request, cancellable: true });
         } finally { if (locked) { activeRecoveries.delete(msg.conversationId); writes.delete(msg.conversationId); } writeReplies.delete(msg.id); }
         return;
       }
@@ -804,6 +821,11 @@ export function createPreviewConnector({ url, secret, hostId, ownerRouter, model
         if (!models || !modelJournal || typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id) || typeof msg.operationId !== 'string' || !/^[0-9a-f-]{36}$/i.test(msg.operationId) || revoked.has(msg.deviceId) || ![...streams.values()].some(s => s.conversationId === id && s.uploadDeviceId === msg.deviceId)) return answer('unavailable');
         try { return answer(models.cancelPrepared(id, msg.operationId) ? 'accepted' : 'unavailable'); } catch { return answer('unavailable'); }
       }
+      if (ownerRouter?.desktopQueue && ['model', 'mode', 'stop', 'approve', 'user-input'].includes(msg.type)) {
+        // The shared queue accepts user input only. It grants no authority
+        // over settings, interruption, approvals or outstanding requests.
+        return beginWrite(msg)('unavailable');
+      }
       if (msg.type === 'model') {
         const answer = beginWrite(msg), id = msg.conversationId;
         if (!models || !modelJournal || typeof id !== 'string' || !/^[0-9a-f-]{36}$/i.test(id) || recoveryLocked(id)) return answer('unavailable');
@@ -935,8 +957,8 @@ export function createPreviewConnector({ url, secret, hostId, ownerRouter, model
               for (const item of claimed) await item.store.discardRejected(item.scope).catch(() => {});
               sentRevisions.delete(id); return;
             }
-            submitted = true; finishClaims(); finishClaims = undefined; await session.sendAttachments(msg.text, files, { clientUserMessageId: operationId });
-          } else { submitted = true; await session.sendText(msg.text, { clientUserMessageId: operationId }); }
+            submitted = true; finishClaims(); finishClaims = undefined; await session.sendAttachments(msg.text, files, { clientUserMessageId: operationId, isCancelled: answer.cancelled });
+          } else { submitted = true; await session.sendText(msg.text, { clientUserMessageId: operationId, isCancelled: answer.cancelled }); }
           sentRevisions.get(id).outcome = 'accepted';
           trace('write', 'outcome', { thread: id, revision, outcome: 'accepted' });
           answer('accepted');
@@ -994,7 +1016,10 @@ export function createPreviewConnector({ url, secret, hostId, ownerRouter, model
         const answer = beginRead(msg);
         try {
           if (!ownerRouter || revoked.has(msg.deviceId) || ![...streams.values()].some(s => s.conversationId === recoveryAttempt[1] && s.uploadDeviceId === msg.deviceId)) return answer(false);
-          answer(true, { status: ownerRouter.journal.recoveryAttempt(hostId, msg.deviceId, recoveryAttempt[1], recoveryAttempt[2]), locked: ownerRouter.isRecoveryLocked(recoveryAttempt[1]), executionTracked: ownerRouter.journal.recoveryAttemptExecutionTracked(hostId, msg.deviceId, recoveryAttempt[1], recoveryAttempt[2]) });
+          const [, threadId, requestId] = recoveryAttempt;
+          let status = ownerRouter.journal.recoveryAttempt(hostId, msg.deviceId, threadId, requestId);
+          if (status === 'pending' && rejectIdleRegistration(threadId, requestId)) status = 'rejected';
+          answer(true, { status, locked: ownerRouter.isRecoveryLocked(threadId), executionTracked: ownerRouter.journal.recoveryAttemptExecutionTracked(hostId, msg.deviceId, threadId, requestId) });
         } catch { answer(false); }
         return;
       }
@@ -1024,7 +1049,8 @@ export function createPreviewConnector({ url, secret, hostId, ownerRouter, model
       // Version 3 clients understand keyed history windows; never stream their
       // entire loaded desktop history when a request omits the optional flag.
       const historyWindow = msg.historyWindow === true || msg.viewDelta === 3;
-      const session = createSession({ conversationId: m[1], hostId: 'local' }); session.uploadDeviceId = msg.deviceId; session.historyWindow = historyWindow; session.lazyOutput = msg.lazyOutput === true && historyWindow; streams.set(msg.id, session);
+      const session = ownerRouter?.desktopQueue?.createSession(m[1]) ?? createSession({ conversationId: m[1], hostId: 'local' });
+      session.uploadDeviceId = msg.deviceId; session.historyWindow = historyWindow; session.lazyOutput = msg.lazyOutput === true && historyWindow; streams.set(msg.id, session);
       const connectionDiagnostic = session.connectionDiagnostic = createStreamDiagnostics(msg.id, entry => trace('stream', 'timing', entry));
       connectionDiagnostic.mark('open');
       if (sidebarStatus && msg.sidebarStatus === true && !revoked.has(msg.deviceId)) addSidebarStream(msg.id, msg.deviceId);
@@ -1046,6 +1072,12 @@ export function createPreviewConnector({ url, secret, hostId, ownerRouter, model
       });
       const project = (value, issued = lastIssued) => {
         const view = session.projectFull(value, issued);
+        // Only a recent window is indexed here. The H5 uses recorded-history
+        // for older pages when the live view has no full-history digest.
+        if (ownerRouter?.desktopQueue && !view.history.complete) {
+          view.history = { complete: false, reason: 'recorded-history', cursor: view.turns[0]?.id ?? null };
+          return view;
+        }
         if (!historyWindow) return view;
         try { const window = makeWindow(view); return session.lazyOutput ? lazyToolOutputs(window, view) : window; }
         catch (error) { if (error.message !== 'unstable turn keys') throw error; return view; }
@@ -1166,7 +1198,7 @@ export function createPreviewConnector({ url, secret, hostId, ownerRouter, model
       session.on('state', event => {
         if (!streams.has(msg.id)) return;
         if (event.status === 'ready') connectionDiagnostic.mark('first-ready');
-        if (event.status === 'ready') models?.observe({ deviceId: msg.deviceId, threadId: m[1], session });
+        if (event.status === 'ready' && !ownerRouter?.desktopQueue) models?.observe({ deviceId: msg.deviceId, threadId: m[1], session });
         const wasUnavailable = latest?.status === 'unavailable';
         if (event.status !== 'ready' && wasUnavailable && historyLoading) return;
         clearImageTimer(msg.id);

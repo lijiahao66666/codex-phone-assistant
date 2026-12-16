@@ -5,7 +5,50 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { listDesktopThreads } from '../src/desktop/thread-list.mjs';
+import { readProjectState } from '../src/desktop/project-state.mjs';
 import { createHash } from 'node:crypto';
+
+test('migrated project selection and sidebar share SQLite metadata without merging frozen JSON or other owners', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'codex-hub-project-state-'));
+  const db = new DatabaseSync(join(dir, '.codex-global-state.sqlite'));
+  t.after(async () => { db.close(); await rm(dir, { recursive: true, force: true }); });
+  const index = new DatabaseSync(join(dir, 'state_5.sqlite'));
+  index.exec("CREATE TABLE threads (id TEXT, title TEXT, name TEXT, recency_at_ms INTEGER, archived INTEGER, source TEXT, thread_source TEXT, preview TEXT, cwd TEXT)");
+  const add = index.prepare("INSERT INTO threads VALUES (?, ?, NULL, ?, 0, 'vscode', 'user', 'shown', ?)");
+  add.run('a', 'Assigned', 3, dir); add.run('b', 'Projectless', 2, dir); add.run('c', 'By root', 1, dir);
+  index.close();
+  await writeFile(join(dir, '.codex-global-state.json'), JSON.stringify({ 'local-projects': { old: { id: 'old', name: 'Old' } } }));
+  db.exec('CREATE TABLE settings (scope TEXT, key TEXT, value TEXT, PRIMARY KEY(scope,key)) WITHOUT ROWID');
+  const insert = db.prepare('INSERT INTO settings VALUES (?,?,?)');
+  const projects = { p: { id: 'p', name: 'P', rootPaths: [dir] }, q: { id: 'q', name: 'Q', rootPaths: [join(dir, 'other')] } };
+  insert.run('global', 'local-projects', JSON.stringify(projects));
+  insert.run('global', 'project-order', '["q","p"]');
+  insert.run('global', 'thread-project-assignments', JSON.stringify({ a: { projectKind: 'local', projectId: 'q' } }));
+  insert.run('global', 'projectless-thread-ids', '["b"]');
+  insert.run('other', 'local-projects', '{}');
+  const digest = values => createHash('sha256').update(JSON.stringify(values)).digest('hex');
+  const scope = 'electron-owner-atoms:' + digest(['user','account']);
+  insert.run(scope, 'local-document-identity', JSON.stringify({ accountId: 'account', userId: 'user' }));
+  insert.run(scope, 'sidebar-project-expanded-v1-codex:p', 'true');
+  insert.run('electron-owner-atoms:other', 'sidebar-project-expanded-v1-codex:q', 'true');
+  insert.run('global', 'electron-thread-read-state-v1', JSON.stringify({ unreadByIdentity: {
+    [digest(['chatgpt', 'account', 'user'])]: { ['local:' + 'a'.repeat(64)]: ['c'] },
+    [digest(['chatgpt', 'other', 'user'])]: { ['local:' + 'b'.repeat(64)]: ['a'] },
+  } }));
+  const state = await readProjectState(dir);
+  assert.deepEqual(state['local-projects'], projects);
+  assert.equal(state['electron-thread-read-state-v1'], undefined);
+  const list = await listDesktopThreads({ codexHome: dir });
+  assert.deepEqual(list.projects.map(g => [g.id, g.expanded, g.threads.map(task => [task.id, !!task.unread])]),
+    [['q', false, [['a', false]]], ['p', true, [['c', true]]]]);
+  assert.deepEqual(list.recent.map(task => task.id), ['b']);
+  insert.run('electron-owner-atoms:other', 'local-document-identity', JSON.stringify({ accountId: 'other', userId: 'user' }));
+  const ambiguous = await listDesktopThreads({ codexHome: dir });
+  assert.deepEqual(ambiguous.nativeUnread, { status: 'unavailable' });
+  assert.equal(ambiguous.projects.some(g => g.expanded), false);
+  db.exec("DELETE FROM settings WHERE scope='global' AND key='local-projects'");
+  assert.deepEqual((await listDesktopThreads({ codexHome: dir })).projects, []);
+});
 
 test('lists only visible desktop user threads in assigned projects and paginates ties', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'codex-hub-list-'));

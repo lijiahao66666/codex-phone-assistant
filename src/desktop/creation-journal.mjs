@@ -61,6 +61,15 @@ export class CreationJournal {
     const row = this.db.prepare('SELECT status FROM recovery_attempts WHERE host_id=? AND device_id=? AND thread_id=? AND request_id=?').get(hostId, deviceId, threadId, requestId);
     return ['registered', 'dispatching'].includes(row?.status) ? 'pending' : row?.status || 'missing';
   }
+  rejectUndispatchedRecovery(hostId, deviceId, threadId, requestId) {
+    // dispatchRecovery atomically moves a real resume out of 'registered'.
+    // Never infer non-dispatch from a missing execution identity or lock alone.
+    return this.db.prepare(`UPDATE recovery_attempts SET status='rejected'
+      WHERE host_id=? AND device_id=? AND thread_id=? AND request_id=? AND status='registered'
+        AND execution_id IS NULL AND execution_pid IS NULL AND execution_started IS NULL
+        AND NOT EXISTS (SELECT 1 FROM recovery_writes WHERE host_id=? AND thread_id=?)`)
+      .run(hostId, deviceId, threadId, requestId, hostId, threadId).changes === 1;
+  }
   recoveryAttemptExecutionTracked(hostId, deviceId, threadId, requestId) {
     const row = this.db.prepare('SELECT execution_id,execution_pid,execution_started FROM recovery_attempts WHERE host_id=? AND device_id=? AND thread_id=? AND request_id=?').get(hostId, deviceId, threadId, requestId);
     if (!row) return null;

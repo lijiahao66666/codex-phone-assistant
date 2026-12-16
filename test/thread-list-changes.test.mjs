@@ -47,6 +47,23 @@ test('read-only list watcher detects index and project changes without fetching 
   } finally { watcher.stop(); db.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
+test('list watcher detects migrated SQLite project changes before a WAL checkpoint', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'phone-settings-wal-'));
+  const db = new DatabaseSync(join(dir, 'state_5.sqlite'));
+  const settings = new DatabaseSync(join(dir, '.codex-global-state.sqlite'));
+  const watcher = new ThreadListChanges({ codexHome: dir, intervalMs: 20 });
+  t.after(async () => { watcher.stop(); settings.close(); db.close(); await rm(dir, { recursive: true, force: true }); });
+  settings.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE settings (scope TEXT, key TEXT, value TEXT)');
+  watcher.start();
+  await until(() => watcher.stateStamp, 'SQLite baseline without a JSON file');
+  const stamp = watcher.stateStamp;
+  settings.exec("INSERT INTO settings VALUES ('global', 'window', 'true')");
+  await until(() => watcher.stateStamp !== stamp, 'unrelated settings inspected');
+  assert.equal(watcher.version, 0);
+  settings.exec("INSERT INTO settings VALUES ('global', 'local-projects', '{}')");
+  await until(() => watcher.version === 1, 'new project metadata change');
+});
+
 test('desktop list changes cross connector and relay SSE before a phone reloads the list', { timeout: 10000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'phone-list-stream-'));
   const db = new DatabaseSync(join(dir, 'state_5.sqlite'));

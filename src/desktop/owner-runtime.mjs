@@ -12,6 +12,9 @@ import { DesktopSession } from './session.mjs';
 import { readProcessStartIdentity, reconcileExitedRecoveryExecutions } from './recovery-execution.mjs';
 import { createCreatedThreadOwner } from './created-thread-owner.mjs';
 import { openDesktopThread } from './open-thread.mjs';
+import { readProjectState } from './project-state.mjs';
+import { createDesktopQueue, supportsDesktopQueue } from './desktop-queue.mjs';
+import { trace } from './diagnostics.mjs';
 
 export async function confirmRecoverySnapshot(threadId, ownerId, { socketPath, timeoutMs = 15000, createSession, createClient } = {}) {
   const session = createSession ? createSession(threadId) : new DesktopSession({ conversationId: threadId,
@@ -30,7 +33,7 @@ export async function confirmRecoverySnapshot(threadId, ownerId, { socketPath, t
 }
 
 export async function localProjects(codexHome = join(homedir(), '.codex')) {
-  const state = JSON.parse(await readFile(join(codexHome, '.codex-global-state.json'), 'utf8'));
+  const state = await readProjectState(codexHome);
   return Object.values(state['local-projects'] || {}).flatMap(project => {
     const roots = project?.rootPaths;
     return typeof project?.id === 'string' && Array.isArray(roots) && roots.length > 0 && roots.every(root => typeof root === 'string' && isAbsolute(root))
@@ -75,7 +78,7 @@ async function releaseStaleAppServer(pidFile) {
   } catch { /* no pid file */ }
 }
 
-export async function createOwnerRuntime({ hostId, codexHome = join(homedir(), '.codex'), dataDir = join(homedir(), '.config/codex-hub'), ownerOptions = {}, projects = () => localProjects(codexHome), openCreatedThread }) {
+export async function createOwnerRuntime({ hostId, codexHome = join(homedir(), '.codex'), dataDir = join(homedir(), '.config/codex-hub'), ownerOptions = {}, projects = () => localProjects(codexHome), openCreatedThread, wakeQueuedThread }) {
   const bundled = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex';
   const defaultSocketPath = process.platform === 'win32' ? '\\\\.\\pipe\\codex-ipc' : join(codexHome, 'ipc/ipc.sock');
   const socketPath = ownerOptions.socketPath ?? defaultSocketPath;
@@ -126,9 +129,15 @@ export async function createOwnerRuntime({ hostId, codexHome = join(homedir(), '
     // Isolated/custom IPC runtimes have no native Desktop to open. Production
     // uses the installed protocol handler; tests can supply an isolated opener.
     const opener = openCreatedThread ?? (socketPath === defaultSocketPath ? openDesktopThread : null);
-    const createdThreadOwner = opener ? createCreatedThreadOwner({ localOwner: owner, openThread: opener, createClient: sharedClient }) : null;
+    const queueAvailable = wakeQueuedThread || (!openCreatedThread && socketPath === defaultSocketPath &&
+      await supportsDesktopQueue({ owner, codexHome, createClient: sharedClient }));
+    const desktopQueue = queueAvailable ? createDesktopQueue({ owner, codexHome, hostId, journal, wake: wakeQueuedThread,
+      trace: wakeQueuedThread ? undefined : trace }) : null;
+    if (desktopQueue && !wakeQueuedThread) trace('desktop', 'transport', { mode: 'queue' });
+    const createdThreadOwner = desktopQueue || (opener ? createCreatedThreadOwner({ localOwner: owner, openThread: opener, createClient: sharedClient }) : null);
     const router = new OwnerRouter({ discover, verifyOwner, localOwner: owner, createdThreadOwner, historicalThreadOwner: createdThreadOwner, projects, journal, hostId, recoveryExecution, competeUnknown: true,
       confirmRecovery: (threadId, ownerId) => confirmRecoverySnapshot(threadId, ownerId, { createClient: sharedClient }) });
+    router.desktopQueue = desktopQueue;
     let childExited = false, resolveChildExit;
     const childExit = new Promise(resolve => { resolveChildExit = resolve; });
     const onChildExit = () => {
