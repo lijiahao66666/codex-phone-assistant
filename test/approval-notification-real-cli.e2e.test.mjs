@@ -38,7 +38,7 @@ for (const [kind, title, output] of scenarios) test('isolated CLI notification d
   const dir = await mkdtemp(join(tmpdir(), 'codex-phone-approval-push-'));
   const deliveries = [], events = [], phases = [];
   let modelEntered = false, turnId;
-  let releaseModel, monitor, connector, runtime, relay, created, recency = 1;
+  let releaseModel, monitor, connector, runtime, relay, created;
   const gate = new Promise(resolve => { releaseModel = resolve; });
   const mock = createServer((req, res) => {
     if (req.url !== '/v1/responses' || req.method !== 'POST') return res.writeHead(404).end();
@@ -76,19 +76,16 @@ for (const [kind, title, output] of scenarios) test('isolated CLI notification d
     const config = ['features.default_mode_request_user_input=true', 'model_provider="mock"', 'model="mock-model"', 'approval_policy="on-request"', 'sandbox_mode="workspace-write"', 'model_providers.mock.name="mock"', `model_providers.mock.base_url="http://127.0.0.1:${mock.address().port}/v1"`, 'model_providers.mock.wire_api="responses"', 'model_providers.mock.env_key="PHONE_TEST_KEY"', 'model_providers.mock.request_max_retries=0', 'model_providers.mock.stream_max_retries=0'].flatMap(value => ['-c', value]);
     runtime = await createOwnerRuntime({ hostId: host.hostId, codexHome: dir, dataDir: join(dir, 'assistant'), ownerOptions: { binary, cwd: dir, socketPath, startRouterWhenMissing: true, args: [...config, 'app-server'], env: isolatedCliEnv(dir) } });
     created = await runtime.owner.create({ cwd: dir, model: 'mock-model' });
-    // Reflect actual turn transitions in the test thread list. startTurn()
-    // can resolve before the CLI emits the first usable native turn snapshot.
     runtime.owner.client.on('outbound', (_raw, message) => {
       if (message.params?.threadId !== created.id) return;
       if (message.method === 'turn/started') turnId = message.params.turn?.id;
       if (['turn/started', 'turn/completed', 'item/tool/requestUserInput', 'item/commandExecution/requestApproval'].includes(message.method)) {
-        recency++;
         phases.push(message.method + (message.params.turn?.status ? '/' + message.params.turn.status : ''));
       }
     });
     const createSession = ({ conversationId, hostId }) => new DesktopSession({ conversationId, hostId, retryBaseMs: 20, createClient: () => new DesktopIpc({ socketPath, timeout: 1000 }) });
     connector = await createPairedDesktopConnector({ credentialPath: credential, allowInsecureForTests: true, retryMs: 25, ownerRouter: runtime.router, createSession,
-      listThreads: async () => ({ projects: [], recent: [{ id: created.id, recency }] }),
+      listThreads: async () => ({ projects: [], recent: [{ id: created.id, recency: 1 }] }),
       createNotificationMonitorForTests: options => (monitor = new TaskNotificationMonitor({ ...options, pollMs: 50, coalesceMs: 20, retryMs: 50,
         readState: async () => ({ status: 'unavailable' }), createProbeClient: () => new DesktopIpc({ socketPath, timeout: 1000 }),
         onEvent: event => { events.push(event); return options.onEvent(event); },
@@ -99,16 +96,18 @@ for (const [kind, title, output] of scenarios) test('isolated CLI notification d
     await until(async () => (await (await fetch(base + '/api/notifications', { headers: readHeaders })).json()).desktopReady, 'notification capability');
     const ecdh = createECDH('prime256v1'); ecdh.generateKeys();
     const subscription = { endpoint: `https://web.push.apple.com/${randomUUID()}`, keys: { p256dh: ecdh.getPublicKey().toString('base64url'), auth: randomBytes(16).toString('base64url') } };
-    const subscribed = await post('/api/notifications', { subscription }, { cookie }); assert.equal(subscribed.status, 200, await subscribed.clone().text());
-    await until(() => monitor?.records.get(created.id)?.summary, 'initial monitor baseline');
-    assert.equal(events.length, 0, 'initial history must not produce a notification');
+    // Start with a known live turn, then enable notifications while the
+    // loopback model is waiting. A made-up timestamp on an empty thread
+    // could previously trigger a probe before its native state was visible.
     await runtime.owner.startTurn(created.id, 'run isolated command');
     await until(() => modelEntered && turnId, 'CLI reaching the local model');
-    recency++;
+    const subscribed = await post('/api/notifications', { subscription }, { cookie }); assert.equal(subscribed.status, 200, await subscribed.clone().text());
     await until(() => {
-      const summary = monitor.records.get(created.id)?.summary;
+      const summary = monitor?.records.get(created.id)?.summary;
       return summary?.turnId === turnId && summary.status === 'inProgress' && monitor.entries.has(created.id);
     }, 'monitor observing the native turn before the model responds');
+    assert.equal(events.length, 0, 'observing an active turn alone must not notify');
+    assert.equal(deliveries.length, 0);
     releaseModel();
     await until(() => deliveries.some(value => value.kind === kind), kind + ' notification delivery');
     assert.equal(events.filter(value => value.kind === kind).length, 1);
@@ -124,7 +123,7 @@ for (const [kind, title, output] of scenarios) test('isolated CLI notification d
   } catch (error) {
     const summary = monitor?.records.get(created?.id)?.summary;
     t.diagnostic(JSON.stringify({ kind, phases, modelEntered, nativeTurn: Boolean(turnId), observed: summary?.status,
-      sameTurn: Boolean(turnId && summary?.turnId === turnId), events: events.map(e => e.kind), deliveries: deliveries.map(d => d.kind) }));
+      probeFailed: monitor?.records.get(created?.id)?.failed, sameTurn: Boolean(turnId && summary?.turnId === turnId), events: events.map(e => e.kind), deliveries: deliveries.map(d => d.kind) }));
     throw error;
   } finally {
     releaseModel(); await connector?.close();
