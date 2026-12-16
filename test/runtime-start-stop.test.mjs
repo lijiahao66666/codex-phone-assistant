@@ -10,7 +10,7 @@ test('shutdown waits for startup and concurrent starts share one connector', asy
   let release, entered, starts = 0, closed = 0, runtimeClosed = 0;
   const ready = new Promise(resolve => { entered = resolve; });
   const gate = new Promise(resolve => { release = resolve; });
-  const context = { Promise, console, setTimeout, clearTimeout, process: { env: {}, platform: 'darwin' }, configPath: '/tmp/test', imagePreview: null,
+  const context = { Promise, console, setTimeout, clearTimeout, process: { env: {}, platform: 'darwin' }, configPath: '/tmp/test', imagePreview: null, sharedWatcher: null,
     createOwnerRuntime: async () => ({ router: {}, async close() { runtimeClosed++; } }),
     createPairedDesktopConnector: async options => {
       starts++; await options.createOwnerRouter('test'); entered(); await gate;

@@ -42,6 +42,25 @@ if (desktop) {
     if (event.isTrusted && command) desktop.postMessage(command);
   });
 }
+// Only the installed Windows shell exposes this per-window source.
+if (!desktop && window.chrome?.webview?.addEventListener) {
+  const host = window.chrome.webview;
+  const action = document.querySelector('#desktop-action');
+  host.addEventListener('message', event => {
+    if (!['shared-ready', 'shared-off'].includes(event.data)) return;
+    const ready = event.data === 'shared-ready';
+    document.querySelector('#startup-note').hidden = false;
+    document.querySelector('#startup-title').textContent = ready ? '已连接桌面端 · 共享模式' : '尚未连接共享模式';
+    document.querySelector('#startup-description').textContent = ready
+      ? '手机操作不会重启桌面端。'
+      : '若桌面端已打开，请等任务完成后完全退出，再从这里打开。';
+    action.hidden = ready;
+    action.textContent = '打开桌面端';
+  });
+  action.addEventListener('click', event => {
+    if (event.isTrusted && !action.hidden) host.postMessage('open-shared');
+  });
+}
 let devicesTimer, devicesGeneration = 0;
 let expiryTimer, pollTimer, pollGeneration = 0, pollSequence = 0;
 const deciding = new Set();

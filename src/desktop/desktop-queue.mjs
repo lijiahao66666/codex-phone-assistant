@@ -1,7 +1,8 @@
+import { spawn } from 'node:child_process';
 import { randomUUID, createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, statSync } from 'node:fs';
+import { join, win32 } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { openDesktopThread } from './open-thread.mjs';
@@ -12,11 +13,45 @@ import { attachmentInput } from './session.mjs';
 const unavailable = () => Object.assign(new Error('Desktop queue unavailable'), { code: 'unavailable' });
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
+// Never use the machine-wide codex: association for queued messages. A second
+// installed client may own that association while using a different queue.
+function windowsQueueTarget(owner, {
+  executable = process.env.CODEX_PHONE_WINDOWS_DESKTOP_EXE,
+  isFile = path => statSync(path, { throwIfNoEntry: false })?.isFile(),
+} = {}) {
+  const binary = owner.options?.binary;
+  const launched = owner.client?.child?.spawnfile;
+  if (![executable, binary, launched].every(p => typeof p === 'string' && /^[a-z]:[\\/]/i.test(p))) return null;
+  const desktop = win32.normalize(executable);
+  if (!/^(?:codex|chatgpt)\.exe$/i.test(win32.basename(desktop)) || win32.relative(binary, launched)) return null;
+  const resources = win32.join(win32.dirname(desktop), 'resources');
+  const relative = win32.relative(resources, binary).toLowerCase();
+  if (!['codex.exe', 'app.asar.unpacked\\codex.exe', 'codex-cli\\bin\\codex.exe'].includes(relative)) return null;
+  try { return [desktop, binary, win32.join(resources, 'app.asar')].every(isFile) ? desktop : null; }
+  catch { return null; }
+}
+
+async function wakeWindowsQueue(executable, id, { launch = spawn } = {}) {
+  if (!executable || typeof id !== 'string' || !uuid.test(id)) throw unavailable();
+  // Desktop consumes a wake URI from the second instance's argv. Do not wait
+  // for exit or kill on timeout: if Desktop closed meanwhile this may be the
+  // main instance. A successful spawn is not a message delivery receipt.
+  await new Promise((resolve, reject) => {
+    const child = launch(executable, ['codex://threads/wake/' + id], {
+      shell: false, windowsHide: true, stdio: 'ignore',
+    });
+    child.once('error', reject);
+    child.once('spawn', () => { child.unref(); resolve(); });
+  });
+}
+
 // Prefer a functioning native IPC endpoint. Do not change transports for a
 // timeout, a permissions error, or an unrecognized server response.
-export async function supportsDesktopQueue({ owner, codexHome, createClient }) {
-  if (process.platform !== 'darwin' || !existsSync('/Applications/ChatGPT.app') ||
-      !existsSync(join(codexHome, '.codex-global-state.sqlite')) || !existsSync(join(codexHome, 'queue_1.sqlite'))) return false;
+export async function supportsDesktopQueue({ owner, codexHome, createClient, platform = process.platform, windows }) {
+  if (!existsSync(join(codexHome, '.codex-global-state.sqlite')) || !existsSync(join(codexHome, 'queue_1.sqlite'))) return false;
+  if (platform === 'win32') {
+    if (!windowsQueueTarget(owner, windows)) return false;
+  } else if (platform !== 'darwin' || !existsSync('/Applications/ChatGPT.app')) return false;
   const client = createClient();
   try { await client.connect(); return false; }
   catch (error) { if (!['ENOENT', 'ECONNREFUSED'].includes(error.code)) return false; }
@@ -33,7 +68,13 @@ export async function supportsDesktopQueue({ owner, codexHome, createClient }) {
 }
 
 export function createDesktopQueue({ owner, hostId, codexHome, journal, trace = () => {},
-  wake = id => openDesktopThread(id, { wakeQueued: true }), readActive = createActiveChatReader({ codexHome }) }) {
+  wake, platform = process.platform, windows, readActive = createActiveChatReader({ codexHome }) }) {
+  const nativeWindows = platform === 'win32' && !wake;
+  const target = nativeWindows && windowsQueueTarget(owner, windows);
+  const ensureTarget = () => {
+    if (nativeWindows && (!target || target !== windowsQueueTarget(owner, windows))) throw unavailable();
+  };
+  wake ??= nativeWindows ? id => wakeWindowsQueue(target, id, windows) : id => openDesktopThread(id, { wakeQueued: true });
   const pager = createRecordedHistoryPager({ codexHome });
   const initialIdentity = readDesktopIdentity(codexHome);
   let revision = 0;
@@ -72,6 +113,7 @@ export function createDesktopQueue({ owner, hostId, codexHome, journal, trace = 
           if (!(await list(threadId)).some(item => item.clientUserMessageId === operation)) return;
         }
         inspect(threadId);
+        ensureTarget();
         await wake(threadId);
         return;
       } catch { /* A failed wake is never permission to enqueue a second time. */ }
@@ -89,6 +131,7 @@ export function createDesktopQueue({ owner, hostId, codexHome, journal, trace = 
           (item.input?.length === input.length && input.every((part, i) =>
             item.input[i]?.type === part.type && item.input[i]?.text === part.text && item.input[i]?.path === part.path)))) throw unavailable();
       inspect(threadId);
+      ensureTarget();
       if (isCancelled() || journal.threadWritePending(hostId, threadId) || journal.recoveryPending(hostId, threadId)) throw unavailable();
     } catch { throw unavailable(); }
     let result;

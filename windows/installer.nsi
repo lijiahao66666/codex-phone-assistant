@@ -1,9 +1,10 @@
 Unicode true
+SetCompressor /SOLID lzma
 !ifndef VERSION
-  !define VERSION "1.0.1"
+  !define VERSION "1.0.3"
 !endif
 !ifndef FILEVERSION
-  !define FILEVERSION "1.0.1.0"
+  !define FILEVERSION "1.0.3.0"
 !endif
 !ifndef APP_ICON
   !define APP_ICON "app.ico"
@@ -40,15 +41,33 @@ Function QuitRunningAssistant
   FindWindow $0 "" "codex手机助手"
   StrCmp $0 0 done
   ExecWait '"$INSTDIR\codex-phone-assistant.exe" --quit'
-  Sleep 800
+  StrCpy $2 32
+  waitForQuit:
+  Sleep 200
   FindWindow $0 "" "codex手机助手"
   StrCmp $0 0 done
+  IntOp $2 $2 - 1
+  IntCmp $2 0 waitingFailed waitingFailed waitForQuit
+  waitingFailed:
   MessageBox MB_ICONSTOP|MB_OK "codex手机助手正在运行，Windows 无法覆盖被占用的程序文件。$\r$\n$\r$\n请从系统托盘右键选择“退出”，然后重新运行安装包。"
   Abort
   done:
 FunctionEnd
 
+!macro CheckDesktopBridge
+  IfFileExists "$INSTDIR\codex-phone-cli.exe" 0 bridgeFree
+  ClearErrors
+  FileOpen $1 "$INSTDIR\codex-phone-cli.exe" a
+  IfErrors 0 bridgeOpened
+  MessageBox MB_ICONSTOP|MB_OK "桌面端正在使用共享模式。请在任务完成后完全退出桌面端，再安装或卸载手机助手。"
+  Abort
+  bridgeOpened:
+  FileClose $1
+  bridgeFree:
+!macroend
+
 Function .onInit
+  !insertmacro CheckDesktopBridge
   Call QuitRunningAssistant
 FunctionEnd
 
@@ -62,6 +81,7 @@ Function un.onInit
   MessageBox MB_ICONSTOP "卸载程序不在预期的安装目录中。"
   Abort
   unPathOk:
+  !insertmacro CheckDesktopBridge
 FunctionEnd
 
 Section "Install"

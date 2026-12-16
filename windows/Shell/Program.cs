@@ -9,8 +9,10 @@ namespace CodexPhone;
 internal static class Program
 {
     [STAThread]
-    private static void Main(string[] args)
+    private static int Main(string[] args)
     {
+        if (string.Equals(Path.GetFileName(Environment.ProcessPath), "codex-phone-cli.exe", StringComparison.OrdinalIgnoreCase))
+            return SharedCli.RunAsync(args).GetAwaiter().GetResult();
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         ApplicationConfiguration.Initialize();
         using var guard = new Mutex(true, @"Local\codex-phone-assistant", out var created);
@@ -20,9 +22,10 @@ internal static class Program
         {
             if (args.Contains("--quit", StringComparer.OrdinalIgnoreCase)) quitEvent.Set();
             else showEvent.Set();
-            return;
+            return 0;
         }
         Application.Run(new PhoneForm(showEvent, quitEvent));
+        return 0;
     }
 }
 
@@ -36,6 +39,9 @@ internal sealed class PhoneForm : Form
     private readonly System.Windows.Forms.Timer updateTimer = new() { Interval = 6 * 60 * 60 * 1000 };
     private Process? runtime;
     private Uri? panelUri;
+    private WindowsDesktop? desktop;
+    private bool sharedReady;
+    private bool panelLoaded;
     private bool quitting;
     private bool checkingUpdates;
 
@@ -108,6 +114,7 @@ internal sealed class PhoneForm : Form
     {
         try
         {
+            var discovery = Task.Run(WindowsDesktop.Find);
             var webViewData = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "codex-phone-assistant",
@@ -121,10 +128,22 @@ internal sealed class PhoneForm : Form
             web.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
             await web.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(
                 "window.webkit={messageHandlers:{pairRequest:{postMessage:x=>window.chrome.webview.postMessage(x)}}};");
+            web.CoreWebView2.NavigationCompleted += (_, e) => {
+                panelLoaded = e.IsSuccess;
+                UpdateDesktopStatus();
+            };
             web.CoreWebView2.WebMessageReceived += (_, e) => {
-                if (panelUri != null && Uri.TryCreate(e.Source, UriKind.Absolute, out var source) &&
-                    source.Scheme == panelUri.Scheme && source.Host == panelUri.Host && source.Port == panelUri.Port &&
-                    e.TryGetWebMessageAsString() == "pending") ShowPanel();
+                if (panelUri == null || !Uri.TryCreate(e.Source, UriKind.Absolute, out var source) ||
+                    source.Scheme != panelUri.Scheme || source.Host != panelUri.Host || source.Port != panelUri.Port) return;
+                string message;
+                try { message = e.TryGetWebMessageAsString(); }
+                catch (ArgumentException) { return; }
+                if (message == "pending") ShowPanel();
+                if (message != "open-shared" || desktop == null || sharedReady || quitting) return;
+                if (MessageBox.Show(this, "将打开电脑上的桌面端，尝试启用共享模式。已打开的程序不会自动退出。",
+                    Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
+                try { desktop.Open(); }
+                catch (Exception ex) { MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Information); }
             };
             web.CoreWebView2.NavigationStarting += (_, e) => {
                 if (panelUri == null || !Uri.TryCreate(e.Uri, UriKind.Absolute, out var target) ||
@@ -133,7 +152,7 @@ internal sealed class PhoneForm : Form
 
             var start = new ProcessStartInfo(Path.Combine(AppContext.BaseDirectory, "node.exe")) {
                 WorkingDirectory = Path.Combine(AppContext.BaseDirectory, "runtime"),
-                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
                 StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
             };
             var entry = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "runtime-entry.txt")).Trim();
@@ -146,19 +165,44 @@ internal sealed class PhoneForm : Form
             start.ArgumentList.Add(entryPath);
             start.Environment.Remove("NODE_OPTIONS");
             start.Environment.Remove("NODE_PATH");
+            start.Environment["CODEX_PHONE_PARENT_STDIN"] = "1";
+            start.Environment.Remove("CODEX_PHONE_WINDOWS_PIPE");
+            start.Environment.Remove("CODEX_PHONE_WINDOWS_DESKTOP_EXE");
+            desktop = await discovery;
+            if (quitting || IsDisposed) return;
+            desktop?.Configure(start);
             runtime = Process.Start(start) ?? throw new InvalidOperationException("无法启动后台服务");
             runtime.EnableRaisingEvents = true;
             runtime.Exited += (_, _) => { if (!quitting && IsHandleCreated) BeginInvoke(ShowError); };
-            _ = runtime.StandardError.ReadToEndAsync();
-            var line = await runtime.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(20));
-            if (line is null || !line.StartsWith("PANEL_URL=", StringComparison.Ordinal) ||
-                !Uri.TryCreate(line[10..], UriKind.Absolute, out var url) || url.Scheme != "http" || url.Host != "127.0.0.1")
-                throw new InvalidOperationException("后台服务未就绪");
-            panelUri = url;
-            web.Source = url;
-            _ = runtime.StandardOutput.ReadToEndAsync();
+            _ = runtime.StandardError.BaseStream.CopyToAsync(Stream.Null);
+            var ready = new TaskCompletionSource<Uri>(TaskCreationOptions.RunContinuationsAsynchronously);
+            _ = ReadRuntimeAsync(runtime.StandardOutput, ready);
+            panelUri = await ready.Task.WaitAsync(TimeSpan.FromSeconds(25));
+            if (!quitting) web.Source = panelUri;
         }
         catch (Exception ex) { MessageBox.Show(this, $"启动失败：{ex.Message}", Text, MessageBoxButtons.OK, MessageBoxIcon.Error); }
+    }
+
+    private async Task ReadRuntimeAsync(StreamReader output, TaskCompletionSource<Uri> ready)
+    {
+        try {
+            while (await output.ReadLineAsync() is string line) {
+                if (line is "SHARED_READY=0" or "SHARED_READY=1") {
+                    sharedReady = line.EndsWith('1');
+                    UpdateDesktopStatus();
+                } else if (line.StartsWith("PANEL_URL=", StringComparison.Ordinal) &&
+                    Uri.TryCreate(line[10..], UriKind.Absolute, out var url) && url.Scheme == "http" && url.Host == "127.0.0.1") {
+                    ready.TrySetResult(url);
+                }
+            }
+        } catch (IOException) { }
+        finally { ready.TrySetException(new InvalidOperationException("后台服务未就绪")); }
+    }
+
+    private void UpdateDesktopStatus()
+    {
+        if (quitting || !panelLoaded || desktop == null || web.IsDisposed) return;
+        web.CoreWebView2.PostWebMessageAsString(sharedReady ? "shared-ready" : "shared-off");
     }
 
     private void ShowError() => MessageBox.Show(this, "后台服务已退出，请退出助手后重新打开。", Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
@@ -223,7 +267,13 @@ internal sealed class PhoneForm : Form
         updateTimer.Stop();
         tray.Visible = false;
         tray.Dispose();
-        if (runtime is { HasExited: false }) { runtime.Kill(entireProcessTree: true); runtime.WaitForExit(5000); }
+        if (runtime is { HasExited: false }) {
+            // Closing a helper must not terminate a desktop it woke for a queue item.
+            try {
+                runtime.StandardInput.Close();
+                if (!runtime.WaitForExit(5500)) runtime.Kill();
+            } catch (InvalidOperationException) { /* Already stopped. */ }
+        }
         runtime?.Dispose();
     }
 }

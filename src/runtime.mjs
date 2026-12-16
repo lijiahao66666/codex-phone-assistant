@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { connectWindowsDesktop } from './desktop/windows-shared.mjs';
 import { watchSharedDesktop } from './desktop/shared-link.mjs';
 import { access } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
@@ -41,12 +42,15 @@ function reportDesktop(client) {
   console.log('SHARED_READY=' + Number(ready));
 }
 sharedLink.on('selected', reportDesktop);
-const sharedWatcher = process.platform === 'darwin' && process.env.CODEX_PHONE_SHARED_DIR
-  ? watchSharedDesktop(process.env.CODEX_PHONE_SHARED_DIR, client => {
+const windowsPipe = process.platform === 'win32' && process.env.CODEX_PHONE_WINDOWS_DESKTOP_EXE &&
+  process.env.CODEX_BIN && process.env.CODEX_PHONE_WINDOWS_PIPE;
+const endpoint = windowsPipe || (process.platform === 'darwin' && process.env.CODEX_PHONE_SHARED_DIR);
+const sharedWatcher = endpoint
+  ? watchSharedDesktop(endpoint, client => {
     sharedLink.current = client;
     sharedLink.emit('change');
     if (!connector || !client) reportDesktop(client);
-  }) : null;
+  }, windowsPipe ? { open: connectWindowsDesktop } : {}) : null;
 function startConnector() {
   if (connector || stopping || stopChecking) return Promise.resolve();
   if (startPromise) return startPromise;
@@ -55,7 +59,7 @@ function startConnector() {
 }
 async function startConnectorOnce() {
   const next = await createPairedDesktopConnector({ credentialPath: configPath, imagePreview,
-    ...(process.platform === 'darwin' && process.env.CODEX_PHONE_SHARED_DIR ? { sharedLink } : {}),
+    ...(sharedWatcher ? { sharedLink } : {}),
     imageUpload: process.env.HUB_IMAGE_UPLOAD === '1',
     async createOwnerRouter(hostId) {
       try { ownerRuntime = await createOwnerRuntime({ hostId }); return ownerRuntime.router; }
@@ -106,8 +110,14 @@ async function stop() {
   })();
   return stopPromise;
 }
-for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
+function shutdownRuntime() {
   const deadline = setTimeout(() => process.exit(0), 5000);
   deadline.unref();
   void stop().finally(() => { void sharedWatcher?.close(); clearTimeout(deadline); process.exit(0); });
-});
+}
+for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, shutdownRuntime);
+if (process.platform === 'win32' && process.env.CODEX_PHONE_PARENT_STDIN === '1') {
+  process.stdin.once('end', shutdownRuntime);
+  process.stdin.once('error', shutdownRuntime);
+  process.stdin.resume();
+}
