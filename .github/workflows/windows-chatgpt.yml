@@ -7,6 +7,9 @@ on:
       - windows/Shell/**
       - windows/ci/**
   workflow_dispatch:
+concurrency:
+  group: chatgpt-smoke-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -32,18 +35,32 @@ jobs:
           Get-Item "$root\ChatGPT.exe","$root\Codex.exe","$root\resources\codex.exe" -ErrorAction SilentlyContinue | Select-Object Name,Length
           if (!(Test-Path "$root\ChatGPT.exe") -or !(Test-Path "$root\resources\codex.exe")) { throw 'Missing desktop or embedded CLI' }
           "CHATGPT_ROOT=$root" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
-      - name: Install the Windows RC2 release
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.17.1
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build the branch desktop shell and runtime
+        shell: pwsh
         run: |
-          $setup = Join-Path $env:RUNNER_TEMP setup.exe
-          curl.exe -fsSL --retry 2 --max-time 120 -o $setup https://github.com/lijiahao66666/codex-phone-assistant/releases/download/v1.0.3-windows-rc.2/codex-phone-assistant-windows-x64-1.0.3-rc2-setup.exe
-          if ($LASTEXITCODE -or (Get-FileHash $setup).Hash -ne '7b9e95d8cb10b879e6d897cae49565d4af74ee7de39fe4b75c12992ac4944f4e') { throw 'Installer verification failed' }
-          $setupProc = Start-Process $setup -ArgumentList '/S' -Wait -PassThru
-          if ($setupProc.ExitCode) { throw 'Installation failed' }
+          $dir = Join-Path $env:RUNNER_TEMP 'phone-assistant'
+          dotnet publish windows/Shell/CodexPhone.csproj -c Release -r win-x64 --self-contained true -o $dir
+          if ($LASTEXITCODE) { throw 'Publish failed' }
+          npm ci --ignore-scripts --omit=optional --no-fund --no-audit
+          if ($LASTEXITCODE) { throw 'Dependencies failed' }
+          Copy-Item (Get-Command node.exe).Source "$dir\node.exe"
+          New-Item -ItemType Directory "$dir\runtime" | Out-Null
+          Copy-Item -LiteralPath src,public,node_modules,package.json -Destination "$dir\runtime" -Recurse
+          Set-Content "$dir\runtime-entry.txt" 'src/runtime.mjs' -Encoding ascii
       - name: Verify launch and an unpaired desktop connection
         timeout-minutes: 3
         run: |
           Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
-          $dir = Join-Path $env:LOCALAPPDATA 'Programs\codex-phone-assistant'
+          $dir = Join-Path $env:RUNNER_TEMP 'phone-assistant'
           $root = $env:CHATGPT_ROOT
           if ((Test-Path "$env:USERPROFILE\.config\codex-hub\host.json") -or (Test-Path "$env:USERPROFILE\.codex\auth.json")) { throw 'Profile is not empty' }
           $env:HUB_ORIGIN = 'https://127.0.0.1:1'
@@ -62,14 +79,42 @@ jobs:
             if ($shell.MainWindowHandle -ne 0) {
               try {
                 $panel = $ui::FromHandle($shell.MainWindowHandle)
-                $labels = @($panel.FindAll($scope,$condition) | ForEach-Object { $_.Current.Name } | Where-Object { $_ -in $states })
+                $nodes = $panel.FindAll($scope,$condition)
+                $labels = @(foreach ($item in $nodes) {
+                  $label = $item.Current.Name
+                  if ($label -in $states) { $label }
+                })
                 if ($labels.Count) { $state = $labels[0] }
               } catch { $state = 'panel-warming-up' }
             }
             $desktop = @(Get-Process ChatGPT -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$root\ChatGPT.exe" -and $_.MainWindowHandle -ne 0 -and $_.Responding })
             $bridge = @(Get-Process codex-phone-cli -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$dir\codex-phone-cli.exe" })
             $cli = @(Get-Process codex -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$root\resources\codex.exe" })
-            $sample = "window=$($desktop.Count) bridge=$($bridge.Count) cli=$($cli.Count) panel=$state"
+            $record = (Get-Item 'HKCU:\Software\codex-phone-assistant' -ErrorAction SilentlyContinue)
+            $phase = 'none'
+            if ($record) {
+              foreach ($key in $record.GetValueNames()) {
+                if ($key -like 'SharedBridge-*' -and $record.GetValue($key) -match ':(ready|starting|fallback)$($desktop.Count) bridge=$($bridge.Count) cli=$($cli.Count) panel=$state"
+            if ($sample -ne $prev) { Write-Host "OBS $sample"; $prev = $sample }
+            if ($state -eq '已连接 ChatGPT · 共享模式') { throw 'Unexpected paired state in empty profile' }
+            if ($desktop.Count -and $bridge.Count -and $cli.Count -and $state -eq '已连接 ChatGPT，等待手机配对') {
+              $success++
+              if ($success -ge 3) { Write-Host 'PASS: desktop, embedded CLI, bridge and unpaired assistant UI'; exit 0 }
+            } else { $success = 0 }
+            if ($tick -ge 5 -and $state -eq '未识别到可用的 ChatGPT') { break }
+          }
+          if (!$desktop.Count) {
+            Write-Host 'Checking standalone ChatGPT launch separately'
+            Start-Process "$root\ChatGPT.exe"
+            Start-Sleep 12
+            $windows = @(Get-Process ChatGPT -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$root\ChatGPT.exe" -and $_.MainWindowHandle -ne 0 -and $_.Responding })
+            Write-Host "OBS standalone windows=$($windows.Count)"
+          }
+          throw 'Assistant did not reach the unpaired desktop connection state'
+) { $phase = $Matches[1] }
+              }
+            }
+            $sample = "nodes=$($nodes.Count) phase=$phase window=$($desktop.Count) bridge=$($bridge.Count) cli=$($cli.Count) panel=$state"
             if ($sample -ne $prev) { Write-Host "OBS $sample"; $prev = $sample }
             if ($state -eq '已连接 ChatGPT · 共享模式') { throw 'Unexpected paired state in empty profile' }
             if ($desktop.Count -and $bridge.Count -and $cli.Count -and $state -eq '已连接 ChatGPT，等待手机配对') {
