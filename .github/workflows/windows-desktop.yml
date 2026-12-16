@@ -50,6 +50,7 @@ jobs:
       - name: Test queue, desktop sharing and restart behavior
         run: |
           $tests = @(Get-ChildItem test/windows-*.test.mjs,windows/test-*.mjs -File | ForEach-Object FullName)
+          if ($tests.Count -lt 5) { throw 'Missing Windows tests' }
           node --test --test-concurrency=1 @tests test/runtime-start-stop.test.mjs
           if ($LASTEXITCODE) { throw 'Windows tests failed' }
       - name: Build unsigned installer and run updater tests
@@ -71,3 +72,11 @@ jobs:
           if ($uninstall.ExitCode) { throw 'Uninstall failed' }
           for ($i=0; ($i -lt 30) -and (Test-Path "$app/codex-phone-assistant.exe"); $i++) { Start-Sleep -Milliseconds 500 }
           if (Test-Path "$app/codex-phone-assistant.exe") { throw 'Installed files remain' }
+      - name: Keep only the tested installer for five days
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-test-installer
+          path: build/windows/codex-phone-assistant-windows-x64-setup.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 5
