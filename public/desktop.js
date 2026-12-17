@@ -1742,7 +1742,10 @@ function updateComposer() {
   const hasDraft = Boolean(messageInput.value?.trim() || (selectedId && imageDrafts.has(selectedId)));
   stopButton.hidden = !activeTurnId || hasDraft;
   sendButton.hidden = Boolean(activeTurnId && !hasDraft);
-  stopButton.disabled = !connected || !activeTurnId || Boolean(stop && stop.turnId === activeTurnId) || recoveryBlocksWrite();
+  // Stopping an active turn is a control operation. It must remain available
+  // while history recovery is still being checked, otherwise a live H5 turn
+  // can be left running with no way to cancel it.
+  stopButton.disabled = !connected || !activeTurnId || Boolean(stop && stop.turnId === activeTurnId);
   const stopping = stop?.turnId === activeTurnId && !stop?.error;
   stopButton.title = stopping ? '正在停止' : '停止任务';
   stopButton.setAttribute('aria-label', stopping ? '正在停止' : '停止任务');
@@ -1823,7 +1826,7 @@ recoverChat.addEventListener('click', () => {
 stopButton.addEventListener('click', async () => {
   flushPendingRender();
   const id = selectedId, turnId = activeTurnId, scopeGeneration = historyScopeGeneration;
-  if (!id || !turnId || !connected || stops.get(id)?.turnId === turnId || recoveryBlocksWrite()) return;
+  if (!id || !turnId || !connected || stops.get(id)?.turnId === turnId) return;
   stops.set(id, { turnId, pending: true, message: '正在停止...' });
   updateComposer();
   const controller = new AbortController();

@@ -196,6 +196,16 @@ test('business requests bind to the displayed device while another tab has chang
   assert.equal(stop.options.headers['x-codex-expected-device'], deviceA);
 });
 
+test('active stop remains available while history recovery is still pending', async () => {
+  const f = await fixture(); seed(f);
+  f.run(`connected=true;activeTurnId='turn-A';recoveryChecks.delete(recoveryKey(currentDeviceId,selectedId));recoveries.set(recoveryKey(currentDeviceId,selectedId),{status:'pending'});updateComposer()`);
+  assert.equal(f.nodes.get('#stop-turn').disabled, false);
+  await f.nodes.get('#stop-turn').listeners.click();
+  const stop = f.requests.filter(r => r.url.endsWith('/stop')).at(-1);
+  assert.ok(stop, 'stop request should not be blocked by pending recovery');
+  assert.equal(stop.options.headers['x-codex-expected-device'], deviceA);
+});
+
 test('a response body finishing after a device switch is rejected before its payload reaches the caller', async () => {
   const f = await fixture(); f.hold();
   const pending = f.run(`scopedFetch('/api/delayed')`); await tick();
