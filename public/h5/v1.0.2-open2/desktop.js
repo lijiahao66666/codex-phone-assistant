@@ -1898,8 +1898,10 @@ function renderOutgoingMessages() {
     if (failed) feedback.textContent = entry.state === 'failed' ? entry.error : '发送结果未知，请先检查聊天记录';
     else {
       feedback.className += ' outgoing-pending';
-      feedback.setAttribute('aria-label', '待送达');
-      feedback.innerHTML = '<svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><circle cx="8" cy="8" r="5.5"/><path d="M8 4.5V8l2.5 1.5"/></svg>';
+      feedback.setAttribute('aria-label', entry.serverAccepted ? '已排队，等待电脑发送' : '待送达');
+      feedback.innerHTML = entry.serverAccepted
+        ? '<span class="outgoing-pending-label">排队中，等待电脑发送</span>'
+        : '<svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><circle cx="8" cy="8" r="5.5"/><path d="M8 4.5V8l2.5 1.5"/></svg>';
     }
     group.append(feedback);
     if (failed) {
@@ -1938,13 +1940,17 @@ function syncOutgoingWithView(view) {
   const version = outgoingViewVersions.get(key)?.version || 0;
   if (outgoingBarriers.has(key) && version > outgoingBarriers.get(key)) outgoingBarriers.delete(key);
   renderOutgoingMessages();
+  reconcileOutgoing(view);
   void runOutgoingQueue(view.id);
 }
 async function runOutgoingQueue(threadId) {
   const key = outgoingScopeKey(threadId), generation = historyScopeGeneration;
   if (outgoingWorkers.has(key) || outgoingBarriers.has(key)) return outgoingWorkers.get(key);
   const entry = (outgoingMessages.get(key) || [])[0];
-  if (!entry || entry.state !== 'queued' || !outgoingScopeMatches(entry)) return;
+  // A 202 from the shared relay means the desktop queue accepted the write.
+  // Keep its local bubble visible until the live view contains the real user
+  // turn. Never POST an already accepted queue item a second time.
+  if (!entry || entry.state !== 'queued' || entry.serverAccepted || !outgoingScopeMatches(entry)) return;
   if (outgoingWriteBlocked(threadId)) {
     const check = recoveryChecks.get(recoveryKey(currentDeviceId, threadId));
     if (entry.recoveryRequested && !entry.recoveryStarted && canDraftInHistory() && check?.status === 'ready') {
@@ -2032,7 +2038,15 @@ async function sendOutgoing(entry) {
     if (outgoingWriteBlocked(id)) throw Object.assign(new Error('paused'), { code: 'paused' });
     ensureScope(); entry.messageDispatched = true; entry.dispatchVersion = outgoingViewVersions.get(entry.scopeKey)?.version || 0;
     const response = await call(`/api/threads/${encodeURIComponent(id)}/messages`, { method: 'POST', credentials: 'same-origin', cache: 'no-store', headers: { 'content-type': 'application/json' }, body: JSON.stringify(attachmentIds.length ? { text, attachmentIds } : { text }) });
-    if (response.ok) {
+    const accepted = response.ok ? await response.json().catch(() => null) : null;
+    if (response.ok && response.status === 202 && accepted?.queueAccepted === true) {
+      // Shared mode acknowledges queue insertion before the desktop has
+      // written a real user turn. Keep the local bubble until reconcileOutgoing
+      // sees that turn, otherwise the phone appears to lose queued messages.
+      entry.serverAccepted = true;
+      entry.state = 'queued';
+    }
+    else if (response.ok) {
       // The protocol acknowledges acceptance but does not return a message ID.
       // Remove only our local placeholder; never guess which server message is its echo.
       entry.state = 'accepted';
@@ -2210,7 +2224,7 @@ composerForm.addEventListener('submit', async event => {
   const all = [...outgoingMessages.values()].flat();
   if (all.length >= 16 || all.reduce((bytes, entry) => bytes + entry.images.reduce((n, image) => n + image.file.size, 0), 0) + images.reduce((bytes, image) => bytes + image.file.size, 0) > 80 * 1024 * 1024) { sendStatus.textContent = '待发送消息过多，请先处理聊天中的消息'; return; }
   stopVoice(); voiceStatus.textContent = '';
-  const scopeKey = outgoingScopeKey(id), entry = { localId: `local-${++nextOutgoingId}`, scopeKey, scopeGeneration: historyScopeGeneration, threadId: id, text, images, state: 'queued', messageDispatched: false, recoveryRequested: canDraftInHistory() };
+  const scopeKey = outgoingScopeKey(id), entry = { localId: `local-${++nextOutgoingId}`, scopeKey, scopeGeneration: historyScopeGeneration, threadId: id, text, images, state: 'queued', messageDispatched: false, serverAccepted: false, recoveryRequested: canDraftInHistory() };
   outgoingMessages.set(scopeKey, [...(outgoingMessages.get(scopeKey) || []), entry]);
   drafts.delete(id); imageDrafts.delete(id); messageInput.value = ''; imageFile.value = ''; fileInput.value = '';
   followLatest = true; renderImageDraft(); updateComposer(); renderOutgoingMessages();
@@ -4233,10 +4247,10 @@ function showState(view, live = true, loadingPreview = false, immediateWork = nu
         destination = activityGroup.group;
       }
       let content = '';
-      const images = live && Array.isArray(item.images) ? item.images.filter(handle => typeof handle === 'string' && /^[A-Za-z0-9_-]{32}$/.test(handle)) : [];
-      const videos = live && Array.isArray(item.videos) ? item.videos.filter(media => media && typeof media.id === 'string' && /^[A-Za-z0-9_-]{32}$/.test(media.id) && typeof media.mime === 'string') : [];
-      if (item.type === 'agentMessage' || item.type === 'userMessage') content = [item.text, item.imageCount > images.length ? `图片 ${item.imageCount - images.length} 张，暂不支持预览` : ''].filter(Boolean).join('\n');
-      else if (item.type === 'imageView' || item.type === 'imageGeneration') content = images.length || videos.length ? '' : '暂不支持预览';
+      const images = Array.isArray(item.images) ? item.images.filter(handle => typeof handle === 'string' && /^[A-Za-z0-9_-]{32}$/.test(handle)) : [];
+      const videos = Array.isArray(item.videos) ? item.videos.filter(media => media && typeof media.id === 'string' && /^[A-Za-z0-9_-]{32}$/.test(media.id) && typeof media.mime === 'string') : [];
+      if (item.type === 'agentMessage' || item.type === 'userMessage') content = [item.text, item.imageCount > images.length ? `图片 ${item.imageCount - images.length} 张，${live ? '暂不支持预览' : '正在加载预览'}` : ''].filter(Boolean).join('\n');
+      else if (item.type === 'imageView' || item.type === 'imageGeneration') content = images.length || videos.length ? '' : (live ? '暂不支持预览' : '正在加载预览');
       else if (item.type === 'reasoning') content = (item.summary || []).join('\n');
       else if (item.type === 'subAgentActivity') {
         if (item.kind === 'interacted' && !workGroup) continue;
@@ -4583,8 +4597,10 @@ function reconcileOutgoing(view) {
     }
   }
   if (!delivered.size) return;
-  const remaining = entries.filter(entry => !(entry.messageDispatched && delivered.has(entry.text)));
+  const deliveredEntries = entries.filter(entry => entry.serverAccepted && entry.messageDispatched && delivered.has(entry.text));
+  const remaining = entries.filter(entry => !deliveredEntries.includes(entry));
   if (remaining.length === entries.length) return;
+  for (const entry of deliveredEntries) disposeOutgoing(entry);
   if (remaining.length) outgoingMessages.set(key, remaining); else outgoingMessages.delete(key);
   renderOutgoingMessages();
   updateComposer();

@@ -39,7 +39,7 @@ test('send immediately moves text and attachment into chat, keeps composer usabl
     if(url.endsWith('/uploads')&&options.method==='POST')return new Promise(resolve=>{resolveStart=resolve;});
     if(url.includes('/chunks/'))return response();
     if(url.endsWith('/finish'))return response(200,{attachmentId:attachment});
-    if(url.endsWith('/messages'))return response(202,{status:'accepted'});
+    if(url.endsWith('/messages'))return response(202,{status:'accepted',queueAccepted:true});
   });
   f.run(`messageInput.value='first';imageDrafts.set(selectedId,[{kind:'image',url:'blob:first',file:Object.assign(new Blob(['image']),{name:'first.png'})}]);`);
   const first=f.submit();
@@ -60,7 +60,10 @@ test('send immediately moves text and attachment into chat, keeps composer usabl
   await first;await queued;await tick();
   assert.equal(f.requests.filter(r=>r.url.endsWith('/messages')).length,1);
   assert.equal(f.run("outgoingMessages.get(outgoingScopeKey())[0].state"),'queued');
-  // The acknowledgement removes only the local placeholder. A new live view releases the queue.
+  assert.equal(f.run("outgoingMessages.get(outgoingScopeKey())[0].serverAccepted"),true);
+  assert.ok(flattened(f.run('outgoingList')).some(n=>n.textContent==='first'));
+  // The queue acknowledgement keeps the local placeholder until a live view
+  // contains the matching user turn. Only then is the next message released.
   f.run(`syncOutgoingWithView({id:selectedId,turns:[{items:[{id:'server-first',type:'userMessage',text:'first'}]}]})`);
   await tick();
   const sent=f.requests.filter(r=>r.url.endsWith('/messages')).map(r=>JSON.parse(r.options.body));

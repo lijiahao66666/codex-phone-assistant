@@ -341,10 +341,10 @@ export function createPreviewConnector({ url, secret, hostId, ownerRouter, share
       const request = { id: msg.id, deviceId: msg.deviceId, cancelled: false };
       writeReplies.set(msg.id, request);
       const cancelled = () => writeReplies.get(msg.id) !== request || request.cancelled || revoked.has(request.deviceId) || connection !== ws || connection.readyState !== WebSocket.OPEN;
-      const answer = status => {
+      const answer = (status, data = undefined) => {
         if (cancelled()) return;
         writeReplies.delete(msg.id);
-        send({ type: 'response', id: msg.id, status }, connection, { request, cancellable: true });
+        send({ type: 'response', id: msg.id, status, ...(data && typeof data === 'object' ? data : {}) }, connection, { request, cancellable: true });
       };
       answer.cancelled = cancelled;
       answer.request = request;
@@ -969,7 +969,8 @@ export function createPreviewConnector({ url, secret, hostId, ownerRouter, share
           } else { submitted = true; await session.sendText(msg.text, { clientUserMessageId: operationId, isCancelled: answer.cancelled }); }
           sentRevisions.get(id).outcome = 'accepted';
           trace('write', 'outcome', { thread: id, revision, outcome: 'accepted' });
-          answer('accepted');
+          const owner = session.conversation?.ownerId;
+          answer('accepted', typeof owner === 'string' && (owner.startsWith('desktop-shared:') || owner.startsWith('desktop-queue:')) ? { queueAccepted: true } : undefined);
         }
         catch (error) { if (!submitted || ['unavailable', 'unsupported-state'].includes(error?.code)) { for (const item of claimed) await item.store.discardRejected(item.scope).catch(() => {}); sentRevisions.delete(id); if (submitted) trace('write', 'session-rejected-detail', { thread: id, code: ['unavailable', 'unsupported-state'].includes(error?.code) ? error.code : 'other', reason: ['session-not-ready', 'owner-missing', 'cwd-invalid', 'runtime-turn-mismatch', 'owner-changed', 'state-changed-before-write'].includes(error?.reason) ? error.reason : 'other', ...(error?.reason === 'runtime-turn-mismatch' ? { runtime: error.runtime, activeTurnCount: error.activeTurnCount } : {}) }); rejectWrite(submitted ? 'session-rejected' : 'pre-dispatch'); } else { sentRevisions.get(id).outcome = 'unknown'; trace('write', 'outcome', { thread: id, revision, outcome: 'unknown' }); answer('unknown'); } }
         finally { finishClaims?.(); writes.delete(id); }
@@ -1243,10 +1244,11 @@ export function createPreviewConnector({ url, secret, hostId, ownerRouter, share
         void refreshImages();
       });
       try {
-        session.start();
-        // Read-only history does not depend on owner discovery. A live snapshot
-        // still wins, and recovery/write authorization remains a separate step.
+        // Start the bounded read-only history lookup before waiting for the
+        // live session. Ended threads may reject resume, but their indexed
+        // history is still immediately available for viewing.
         if (latest?.status !== 'ready') { latest ??= { status: 'unavailable' }; loadInitialHistory(); }
+        session.start();
       } catch { streams.delete(msg.id); void closeSession(session); send({ type: 'end', id: msg.id }, connection); }
       } finally { if (mutation) activeMutations--; }
     });

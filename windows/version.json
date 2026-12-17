@@ -4,5 +4,6 @@
   "updateFeedUrl": "https://codex.air-inc.top/download/windows/latest-manual.json",
   "installerUrl": "",
   "releaseNotesUrl": "https://codex.air-inc.top/download/",
+  "updateSignatureRequired": false,
   "updatePublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE/w67b2seFuKYKIz3NUZDm/kov/H4iruzcQblSxkz+oryE4tNYlAyxtn51IB4Py2NZTuDyFfFstRdEiGOLskoeQ=="
 }

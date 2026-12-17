@@ -158,7 +158,8 @@ if (-not $updateEnabled) {
     Remove-Item -LiteralPath $signaturePath -Force -ErrorAction SilentlyContinue
     Write-Warning "Update manifest was not signed. Do not publish it as a stable update feed."
   } elseif (-not $UpdatePrivateKeyPath -or -not (Test-Path -LiteralPath $UpdatePrivateKeyPath)) {
-    throw "Windows update signing key is unavailable. Set CODEX_PHONE_WINDOWS_UPDATE_PRIVATE_KEY or pass -UpdatePrivateKeyPath."
+    Remove-Item -LiteralPath $signaturePath -Force -ErrorAction SilentlyContinue
+    Write-Warning "Update manifest is unsigned. HTTPS and version/build validation remain enabled."
   } else {
     & $dotnet $updateTools sign --private-key $UpdatePrivateKeyPath --manifest $manifestPath --signature $signaturePath
     if ($LASTEXITCODE -ne 0) { throw "Update manifest signing failed with exit code $LASTEXITCODE" }

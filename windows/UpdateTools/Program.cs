@@ -85,6 +85,11 @@ internal static class UpdateToolsProgram
             var manualRelease = await manual.CheckAsync();
             Require(manualRelease?.Build == 51 && manualRelease.Version == "0.3.51", "Signed version-only manifest was not accepted");
         }
+        server.Add("/unsigned.json", manualManifest, "application/json");
+        using (var unsigned = new UpdateService(new Uri(server.BaseUri + "unsigned.json"), 50, publicKey, false, true)) {
+            var unsignedRelease = await unsigned.CheckAsync();
+            Require(unsignedRelease?.Build == 51 && unsignedRelease.Version == "0.3.51", "Unsigned version-only manifest was not accepted");
+        }
         var tamperedManual = manualManifest.ToArray();
         tamperedManual[^2] ^= 1;
         server.Add("/manual-tampered.json", tamperedManual, "application/json");

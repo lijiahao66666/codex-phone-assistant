@@ -131,7 +131,8 @@ test('complete output verifies UTF-8 bytes and digest, clearing corrupted data b
   let corrupt = true;
   const expected = '界'.repeat(2000);
   const f = await fixture(url => url.includes('/tool-output?') ? page(url, corrupt ? '错'.repeat(2000) : expected) : undefined);
-  f.show(view(hashOf(expected), Buffer.byteLength(expected))); open(f); await tick(); await tick();
+  f.show(view(hashOf(expected), Buffer.byteLength(expected))); open(f);
+  for (let attempt = 0; attempt < 20 && f.find('.command-output-status')?.textContent === '正在加载命令输出…'; attempt++) await tick();
   assert.equal(f.find('.command-output-text'), undefined);
   assert.match(f.find('.command-output-status').textContent, /加载失败/);
   corrupt = false;

@@ -79,7 +79,7 @@ internal sealed class PhoneForm : Form
         tray.ContextMenuStrip = menu;
         tray.DoubleClick += (_, _) => ShowPanel();
         updates = BuildInfo.UpdateFeed is Uri feed && BuildInfo.Build > 0 && !string.IsNullOrWhiteSpace(BuildInfo.UpdatePublicKey)
-            ? new UpdateService(feed, BuildInfo.Build, BuildInfo.UpdatePublicKey)
+            ? new UpdateService(feed, BuildInfo.Build, BuildInfo.UpdatePublicKey, BuildInfo.UpdateSignatureRequired, false)
             : null;
         updateTimer.Tick += async (_, _) => await CheckForUpdatesAsync(false);
         Shown += (_, _) => _ = StartAfterShownAsync();

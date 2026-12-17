@@ -1132,7 +1132,7 @@ export function createPairRelay({ origin, database = ':memory:', production = fa
         else if (entry.search && !msg.ok && msg.error === 'invalid-cursor') send(entry.res, 400, { error: 'invalid-cursor' });
         else if (entry.recordedHistory && !msg.ok && ['history-changed', 'history-item-too-large'].includes(msg.error)) send(entry.res, msg.error === 'history-changed' ? 409 : 413, { error: msg.error });
         else if (entry.threadAction && msg.status === 'not-supported-desktop-owner') send(entry.res, 409, { error: 'not-supported-desktop-owner' });
-        else if (entry.writing) { const partial = entry.stop && msg.status === 'stopped-goal-pause-failed'; const status = msg.status === 'accepted' || partial ? 202 : msg.status === 'unavailable' ? 409 : 504; send(entry.res, status, status === 202 ? { status: partial ? 'stopped-goal-pause-failed' : 'accepted' } : { error: status === 409 ? 'unavailable' : 'outcome-unknown' }); }
+        else if (entry.writing) { const partial = entry.stop && msg.status === 'stopped-goal-pause-failed'; const status = msg.status === 'accepted' || partial ? 202 : msg.status === 'unavailable' ? 409 : 504; send(entry.res, status, status === 202 ? { status: partial ? 'stopped-goal-pause-failed' : 'accepted', ...(msg.queueAccepted === true ? { queueAccepted: true } : {}) } : { error: status === 409 ? 'unavailable' : 'outcome-unknown' }); }
         else { if (entry.uploadSent && !msg.ok) console.warn('upload-observation', 'desktop-rejected'); send(entry.res, msg.ok ? 200 : 503, msg.ok ? msg.data : { error: msg.error === 'busy' ? 'busy' : 'unavailable' }); }
       } else if (msg.type === 'end' && entry.streaming) { console.warn('connector ended stream'); cancel(msg.id); }
     });

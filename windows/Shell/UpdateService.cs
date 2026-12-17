@@ -10,7 +10,13 @@ namespace CodexPhone;
 
 internal sealed class UpdateException : Exception
 {
-    public UpdateException(string message, Exception? inner = null) : base(message, inner) { }
+    public HttpStatusCode? StatusCode { get; }
+
+    public UpdateException(string message, Exception? inner = null, HttpStatusCode? statusCode = null)
+        : base(message, inner)
+    {
+        StatusCode = statusCode;
+    }
 }
 
 internal sealed class UpdateRelease
@@ -63,15 +69,20 @@ internal sealed class UpdateService : IDisposable
     private readonly HttpClient http;
     private readonly Uri feedUri;
     private readonly byte[] publicKey;
+    private readonly bool signatureRequired;
     private readonly bool allowInsecureForTests;
 
     public int CurrentBuild { get; }
 
     public UpdateService(Uri feedUri, int currentBuild, string publicKeyBase64, bool allowInsecureForTests = false)
+        : this(feedUri, currentBuild, publicKeyBase64, true, allowInsecureForTests) { }
+
+    public UpdateService(Uri feedUri, int currentBuild, string publicKeyBase64, bool signatureRequired, bool allowInsecureForTests)
     {
         this.feedUri = ValidateHttpsUri(feedUri, "更新源", allowInsecureForTests);
         this.CurrentBuild = currentBuild > 0 ? currentBuild : throw new ArgumentOutOfRangeException(nameof(currentBuild));
         this.publicKey = Convert.FromBase64String(publicKeyBase64);
+        this.signatureRequired = signatureRequired;
         this.allowInsecureForTests = allowInsecureForTests;
 
         using var key = ECDsa.Create();
@@ -95,8 +106,15 @@ internal sealed class UpdateService : IDisposable
         try {
             var manifestBytes = await GetBytesAsync(feedUri, MaxManifestBytes, checkTimeout.Token);
             var signatureUri = new Uri(feedUri.AbsoluteUri + ".sig");
-            var signatureBytes = await GetBytesAsync(signatureUri, MaxSignatureBytes, checkTimeout.Token);
-            VerifyManifestSignature(manifestBytes, signatureBytes);
+            try {
+                var signatureBytes = await GetBytesAsync(signatureUri, MaxSignatureBytes, checkTimeout.Token);
+                VerifyManifestSignature(manifestBytes, signatureBytes);
+            } catch (UpdateException error) when (!signatureRequired &&
+                                                   (error.StatusCode == HttpStatusCode.NotFound ||
+                                                    error.Message.Contains("HTTP 404", StringComparison.Ordinal))) {
+                // The 1.0.3 manual feed is HTTPS protected and may omit a
+                // detached signature when no Windows signing certificate exists.
+            }
 
             UpdateRelease? release;
             try {
@@ -235,7 +253,7 @@ internal sealed class UpdateService : IDisposable
         }
         if (!response.IsSuccessStatusCode) {
             response.Dispose();
-            throw new UpdateException($"更新服务器返回 HTTP {(int)response.StatusCode}。");
+            throw new UpdateException($"更新服务器返回 HTTP {(int)response.StatusCode}。", statusCode: response.StatusCode);
         }
         if (response.RequestMessage?.RequestUri is Uri finalUri) ValidateHttpsUri(finalUri, "更新地址", allowInsecureForTests);
         return response;
@@ -318,5 +336,6 @@ internal static class BuildInfo
     public static int Build => int.TryParse(Metadata.GetValueOrDefault("CodexPhone.BuildNumber"), out var value) ? value : 0;
     public static Uri? UpdateFeed => Uri.TryCreate(Metadata.GetValueOrDefault("CodexPhone.UpdateFeedUrl"), UriKind.Absolute, out var uri) ? uri : null;
     public static string UpdatePublicKey => Metadata.GetValueOrDefault("CodexPhone.UpdatePublicKey") ?? "";
+    public static bool UpdateSignatureRequired => !bool.TryParse(Metadata.GetValueOrDefault("CodexPhone.UpdateSignatureRequired"), out var value) || value;
     public static string? ReleaseNotesUrl => Metadata.GetValueOrDefault("CodexPhone.ReleaseNotesUrl");
 }
