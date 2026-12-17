@@ -943,6 +943,7 @@ export function createPairRelay({ origin, database = ':memory:', production = fa
         text = data.text; var attachmentId = data.attachmentId, attachmentIds = data.attachmentIds, turnId = data.turnId, requestId = data.requestId, kind = data.kind, decision = data.decision, answers = data.answers, mode = data.mode, model = data.model, effort = data.effort;
       } else if ((req.method !== 'GET' && !(match[2] === '/threads' && req.method === 'POST')) || write) return send(res, 405, { error: 'method-not-allowed' });
       const peer = peers.get(phone.hostId); if (!peer || peer.readyState !== WebSocket.OPEN) return send(res, 503, { error: 'host-offline' });
+      if (stop && peer.queueOnly) return send(res, 409, { error: 'stop-unavailable-in-queue' });
       const entries = [...pending.values()];
       if (pairPendingCount(entries, phone) - Number(Boolean(reservation)) >= maxPairPending) return send(res, 503, { error: 'busy' });
       const id = randomUUID(), streaming = match[2].endsWith('/events');
@@ -951,7 +952,7 @@ export function createPairRelay({ origin, database = ':memory:', production = fa
       let output = res;
       if (streaming) {
         const gzip = /(?:^|,)\s*gzip\s*(?:;\s*q=(?!0(?:\.0*)?(?:\s*(?:,|$)))\d(?:\.\d+)?)?\s*(?:,|$)/i.test(req.headers['accept-encoding'] || '');
-        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store, no-transform', 'x-accel-buffering': 'no', 'x-content-type-options': 'nosniff', 'x-codex-stream-id': id, vary: 'Accept-Encoding', ...(gzip ? { 'content-encoding': 'gzip' } : {}) });
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store, no-transform', 'x-accel-buffering': 'no', 'x-content-type-options': 'nosniff', 'x-codex-stream-id': id, vary: 'Accept-Encoding', ...(threadId && peer.queueOnly ? { 'x-codex-stop-supported': '0' } : {}), ...(gzip ? { 'content-encoding': 'gzip' } : {}) });
         res.flushHeaders();
         if (gzip) { output = createGzip({ flush: zlibConstants.Z_SYNC_FLUSH }); output.on('error', () => res.destroy()); output.pipe(res); }
       }
@@ -1021,6 +1022,9 @@ export function createPairRelay({ origin, database = ':memory:', production = fa
         // unversioned, never guessed to be a specific app version.
         const releasedV1 = msg.streamFlow === 2 && msg.taskNotifications === 1 && msg.desktopNotificationRead === 1 && msg.desktopUnreadOpen === 1 && msg.activity === 1 && msg.threadSearch === 1;
         ws.uiProtocol = Object.hasOwn(msg, 'uiProtocol') ? (msg.uiProtocol === 1 ? 'v1' : null) : releasedV1 ? 'v1' : 'unversioned';
+        // The released queue connector advertises activity without notifications.
+        // Shared and desktop IPC connectors advertise both, regardless of push settings.
+        ws.queueOnly = msg.uiProtocol === 1 && msg.activity === 1 && msg.taskNotifications !== 1;
         ws.uploadPipeline = msg.uploadChunkBytes === 524288 && msg.uploadConcurrency === 2; streamFlow = msg.streamFlow === 2 ? 2 : msg.streamFlow === 1 ? 1 : false; ws.taskNotifications = msg.taskNotifications === 1 ? 1 : 0; ws.desktopNotificationRead = msg.desktopNotificationRead === 1 ? 1 : 0; ws.desktopUnreadOpen = msg.desktopUnreadOpen === 1 ? 1 : 0; ws.desktopOpen = msg.desktopOpen === 1 ? 1 : 0; ws.activity = msg.activity === 1 ? 1 : 0; ws.threadSearch = msg.threadSearch === 1 ? 1 : 0; updateNotificationSettings(hostId); return;
       }
       const entry = pending.get(msg.id); if (!entry || entry.hostId !== hostId) return;

@@ -10,7 +10,7 @@ const deviceA = '33333333-3333-4333-8333-333333333333';
 const deviceB = '44444444-4444-4444-8444-444444444444';
 const thread = '55555555-5555-4555-8555-555555555555';
 const tick = () => new Promise(resolve => setImmediate(resolve));
-async function fixture({ sidebar = false, deferSidebarHeaders = false } = {}) {
+async function fixture({ sidebar = false, deferSidebarHeaders = false, queueChat = false } = {}) {
   class Element {
     constructor() { this.children = []; this.dataset = {}; this.listeners = {}; this.value = ''; this.style = {}; this.classList = { toggle() {}, contains() { return false; } }; }
     append(...nodes) { this.children.push(...nodes); } replaceChildren(...nodes) { this.children = nodes; } get childNodes() { return this.children; }
@@ -38,6 +38,14 @@ async function fixture({ sidebar = false, deferSidebarHeaders = false } = {}) {
       if (url === '/api/devices') { if(deviceReadFailures-- > 0) return Response.json({error:'unavailable'},{status:503}); return Response.json({ devices, currentDeviceId }); }
       if (url === '/api/devices/select') { if (mutationStatus === 200) currentDeviceId = JSON.parse(options.body).deviceId; return Response.json({}, {status:mutationStatus}); }
       if (url === '/api/devices/remove') return Response.json({}, {status:mutationStatus});
+      if (queueChat && url === `/api/threads/${thread}/events`) {
+        const conversation = { id: thread, runtimeStatus: 'active', turns: [{ id: hostA, status: 'inProgress', items: [] }] };
+        const body = new ReadableStream({ start(controller) {
+          controller.enqueue(new TextEncoder().encode('event: state\ndata: ' + JSON.stringify({ conversation }) + '\n\n'));
+          options.signal.addEventListener('abort', () => controller.close(), { once: true });
+        } });
+        return new Response(body, { headers: { 'content-type': 'text/event-stream', 'x-codex-stop-supported': '0' } });
+      }
       if (hold && (['/api/delayed','/api/chats','/api/host-status'].includes(url) || ['/messages','/model','/mode','/stop'].some(suffix => url.endsWith(suffix)))) return new Promise(resolve => { pendingFetch.push(resolve); });
       if (url === '/api/host-status' && hostOnline !== null) return Response.json({online:hostOnline});
       return Response.json({ projects: [], recent: [] });
@@ -198,12 +206,54 @@ test('business requests bind to the displayed device while another tab has chang
 
 test('active stop remains available while history recovery is still pending', async () => {
   const f = await fixture(); seed(f);
-  f.run(`connected=true;activeTurnId='turn-A';recoveryChecks.delete(recoveryKey(currentDeviceId,selectedId));recoveries.set(recoveryKey(currentDeviceId,selectedId),{status:'pending'});updateComposer()`);
+  f.run(`connected=true;messageInput.value='';activeTurnId='turn-A';recoveryChecks.delete(recoveryKey(currentDeviceId,selectedId));recoveries.set(recoveryKey(currentDeviceId,selectedId),{status:'pending'});updateComposer()`);
   assert.equal(f.nodes.get('#stop-turn').disabled, false);
   await f.nodes.get('#stop-turn').listeners.click();
   const stop = f.requests.filter(r => r.url.endsWith('/stop')).at(-1);
   assert.ok(stop, 'stop request should not be blocked by pending recovery');
   assert.equal(stop.options.headers['x-codex-expected-device'], deviceA);
+});
+
+test('a live queue-mode chat explains where to stop without sending a stop request', async () => {
+  const f = await fixture({ queueChat: true }); seed(f);
+  const connecting = f.run(`connect('${thread}')`);
+  await tick(); f.run("messageInput.value='';updateComposer()");
+  const button = f.nodes.get('#stop-turn');
+  assert.equal(button.hidden, false);
+  assert.equal(button.disabled, true);
+  assert.match(f.nodes.get('#stop-status').textContent, /队列模式下请在电脑上停止任务/);
+  await button.listeners.click();
+  assert.equal(f.requests.some(r => r.url.endsWith('/stop')), false);
+  f.run('active.abort()');
+  await connecting;
+});
+
+test('an explicit stop rejection allows retry, while an unknown outcome stays guarded', async () => {
+  const f = await fixture(); seed(f); f.hold();
+  f.run(`messageInput.value='';activeTurnId='turn-A';updateComposer()`);
+  const button = f.nodes.get('#stop-turn');
+  const first = button.listeners.click();
+  assert.equal(button.disabled, true);
+  f.release(Response.json({ error: 'unavailable' }, { status: 409 })); await first;
+  assert.equal(button.disabled, false);
+  assert.match(f.nodes.get('#stop-status').textContent, /电脑未接受停止请求/);
+  const second = button.listeners.click();
+  assert.equal(button.disabled, true);
+  f.release(Response.json({ error: 'outcome-unknown' }, { status: 504 })); await second;
+  assert.equal(button.disabled, true);
+  assert.match(f.nodes.get('#stop-status').textContent, /停止结果未知/);
+});
+
+test('a queue-mode rejection updates the stop control when the current stream had no capability header', async () => {
+  const f = await fixture(); seed(f); f.hold();
+  f.run(`messageInput.value='';activeTurnId='turn-A';updateComposer()`);
+  const button = f.nodes.get('#stop-turn');
+  assert.equal(button.disabled, false);
+  const stopping = button.listeners.click();
+  f.release(Response.json({ error: 'stop-unavailable-in-queue' }, { status: 409 }));
+  await stopping;
+  assert.equal(button.disabled, true);
+  assert.match(f.nodes.get('#stop-status').textContent, /队列模式下请在电脑上停止任务/);
 });
 
 test('a response body finishing after a device switch is rejected before its payload reaches the caller', async () => {

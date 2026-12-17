@@ -93,12 +93,20 @@ for (const [upload, shared] of [[false, false], [true, false], [false, true]]) t
 }, async () => {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'phone-queue-')));
   let desktop, runtime, connector, relay, reader, reading, server, sharedClient;
+  let completeQueueTurn;
   const requests = [], deliveries = [];
   const mock = createServer(async (req, res) => {
     if (req.url !== '/v1/responses') { res.writeHead(404).end(); return; }
     let body = '';
     for await (const chunk of req) body += chunk;
     const n = requests.push(JSON.parse(body));
+    if (!shared && n === 3) {
+      await new Promise(resolve => {
+        completeQueueTurn = resolve;
+        res.once('close', resolve);
+      });
+      if (res.destroyed) return;
+    }
     if (shared && n === 7) {
       await new Promise(resolve => res.once('close', resolve));
       return;
@@ -203,6 +211,7 @@ for (const [upload, shared] of [[false, false], [true, false], [false, true]]) t
     const path = '/api/threads/' + threadId;
     const stream = await fetch(base + path + '/events', { headers, signal: AbortSignal.timeout(55000) });
     assert.equal(stream.status, 200);
+    assert.equal(stream.headers.get('x-codex-stop-supported'), shared ? null : '0');
     let latest, readError;
     reader = stream.body.getReader();
     reading = readStates(reader, value => { latest = value; }).catch(error => { readError = error; });
@@ -234,7 +243,16 @@ for (const [upload, shared] of [[false, false], [true, false], [false, true]]) t
     const sent = await post('/api/threads/' + threadId + '/messages', { text: prompts[1] });
     assert.equal(sent.status, 202, await sent.clone().text());
     await expectTurns(2);
-    await desktop.request('turn/start', { threadId, input: [{ type: 'text', text: prompts[2], text_elements: [] }] });
+    const continuation = await desktop.request('turn/start', { threadId, input: [{ type: 'text', text: prompts[2], text_elements: [] }] });
+    if (!shared) {
+      await until(() => completeQueueTurn, 'active desktop turn');
+      const stop = await post(path + '/stop', { turnId: continuation.turn.id });
+      assert.equal(stop.status, 409, await stop.clone().text());
+      assert.equal((await stop.json()).error, 'stop-unavailable-in-queue');
+      const running = (await desktop.request('thread/read', { threadId, includeTurns: true })).thread;
+      assert.equal(running.turns.at(-1).status, 'inProgress');
+      completeQueueTurn();
+    }
     await expectTurns(3);
 
     const { thread } = await desktop.request('thread/read', { threadId, includeTurns: true });
@@ -296,6 +314,7 @@ for (const [upload, shared] of [[false, false], [true, false], [false, true]]) t
     assert.ok(!assistantMethods.some(method => ['thread/resume', 'turn/start', 'turn/steer', 'thread/queue/start'].includes(method)));
     assert.deepEqual((await runtime.owner.client.request('thread/loaded/list', {})).data, []);
   } finally {
+    completeQueueTurn?.();
     await reader?.cancel().catch(() => {}); await reading;
     await connector?.close(); await runtime?.close({ force: true }); await desktop?.close();
     await sharedClient?.close();

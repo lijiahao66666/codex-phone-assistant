@@ -19,8 +19,8 @@
       "bytes": 13972
     },
     "desktop.js": {
-      "sha256": "3bd72c46fd913fc9b6ebfcb26c49ffecb0302657377bcfc4e3b3a78e1a7da9de",
-      "bytes": 359210
+      "sha256": "b8b3799b1a9e64c0916091089cb679fd0ba9d1b3ee94d8f1295e5211510358c2",
+      "bytes": 359969
     },
     "html-sanitizer.js": {
       "sha256": "cd37898f9782adf54820c413191b5691803f0f137c799d6edcfd38523b4c2c31",
@@ -98,5 +98,5 @@
     "/h5-bootstrap.mjs",
     "/h5-version-entry.mjs"
   ],
-  "adaptation": "Show approvals above the composer and keep the model picker stable across live updates. Keep unread state local."
+  "adaptation": "Show approvals above the composer and keep the model picker stable across live updates. Keep unread state local. Explain queue-mode stop limits and allow retries after a rejected stop."
 }
