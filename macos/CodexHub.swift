@@ -195,7 +195,6 @@ final class DesktopSharing {
                 return
             }
         }
-        let wasLaunching = launchUntil != nil
         if let deadline = launchUntil {
             if apps.isEmpty && time < deadline { return }
             launchUntil = nil
