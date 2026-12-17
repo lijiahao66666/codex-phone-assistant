@@ -1283,7 +1283,6 @@ unlockModeChange.addEventListener('click', () => {
 });
 let liveMode = null, liveRuntimeStatus = null;
 let activeTurnId = null;
-let stopUnavailable = false;
 const expandedThinking = new Set();
 const expandedChanges = new Set();
 const filePreviewCache = new Map();
@@ -1743,13 +1742,12 @@ function updateComposer() {
   stopButton.hidden = !activeTurnId || hasDraft;
   sendButton.hidden = Boolean(activeTurnId && !hasDraft);
   const currentStop = stop && stop.turnId === activeTurnId ? stop : null;
-  const unavailableMessage = connected && activeTurnId && stopUnavailable ? '队列模式下请在电脑上停止任务' : '';
   // A live turn can be stopped while history recovery is still being checked.
-  stopButton.disabled = !connected || !activeTurnId || stopUnavailable || Boolean(currentStop && !currentStop.retryable);
-  const stopLabel = unavailableMessage || (currentStop && !currentStop.error ? '正在停止' : '停止任务');
+  stopButton.disabled = !connected || !activeTurnId || Boolean(currentStop && !currentStop.retryable);
+  const stopLabel = currentStop && !currentStop.error ? '正在停止' : '停止任务';
   stopButton.title = stopLabel;
   stopButton.setAttribute('aria-label', stopLabel);
-  stopStatus.textContent = unavailableMessage || currentStop?.message || (stop?.error ? stop.message : '');
+  stopStatus.textContent = currentStop?.message || (stop?.error ? stop.message : '');
   // Recovery/model confirmations can clear a write gate without a new live message.
   if (selectedId && (connected || canDraftInHistory()) && !newDraft) { const id = selectedId; void Promise.resolve().then(() => runOutgoingQueue(id)); }
 }
@@ -1826,9 +1824,8 @@ recoverChat.addEventListener('click', () => {
 stopButton.addEventListener('click', async () => {
   flushPendingRender();
   const id = selectedId, turnId = activeTurnId, scopeGeneration = historyScopeGeneration;
-  const stopStream = active;
   const previousStop = stops.get(id);
-  if (!id || !turnId || !connected || stopUnavailable || (previousStop?.turnId === turnId && !previousStop.retryable)) return;
+  if (!id || !turnId || !connected || (previousStop?.turnId === turnId && !previousStop.retryable)) return;
   stops.set(id, { turnId, pending: true, message: '正在停止...' });
   updateComposer();
   const controller = new AbortController();
@@ -1850,10 +1847,7 @@ stopButton.addEventListener('click', async () => {
     else {
       const result = response.status === 409 ? await response.json().catch(() => null) : null;
       if (scopeGeneration !== historyScopeGeneration || stops.get(id)?.turnId !== turnId) return;
-      if (result?.error === 'stop-unavailable-in-queue' && active === stopStream) {
-        stopUnavailable = true;
-        stops.delete(id);
-      } else stops.set(id, { turnId, error: true, retryable: true, message: '电脑未接受停止请求，可重试或在电脑上停止' });
+      stops.set(id, { turnId, error: true, retryable: true, message: '电脑未接受停止请求，可重试或在电脑上停止' });
     }
   } catch {
     if (scopeGeneration === historyScopeGeneration && stops.get(id)?.turnId === turnId) stops.set(id, { turnId, error: true, message: '停止结果未知，请查看任务状态' });
@@ -4809,7 +4803,6 @@ async function connect(id, attempt = 0, preserveView = false, diagnostic = begin
   reconnectTimer = undefined;
   active?.abort();
   const current = new AbortController(); active = current;
-  stopUnavailable = false;
   currentConnectionDiagnostic = diagnostic;
   recoveryStream = null;
   if (currentDeviceId) recoveryChecks.delete(recoveryKey(currentDeviceId, id));
@@ -4873,7 +4866,6 @@ async function connect(id, attempt = 0, preserveView = false, diagnostic = begin
     diagnostic.mark('headers'); diagnostic.correlate(response.headers?.get?.('x-codex-stream-id'));
     if (response.status === 401 || response.status === 403) { const message = await responseError(response, '配对状态不可用'); if (active !== current || current.signal.aborted) return; clearRecentViews(); current.abort(); fail(message); return; }
     if (!response.ok || !response.body) throw new Error(await responseError(response, `连接失败 (${response.status})`));
-    stopUnavailable = response.headers?.get?.('x-codex-stop-supported') === '0';
     recoveryStream = { threadId: id, controller: current };
     void checkModelStatus();
     if (currentDeviceId) void checkRecoveryStatus(id, currentDeviceId, recoveryStream);

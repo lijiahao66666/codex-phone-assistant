@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
-import { windowsSharedConnector } from '../src/pairing/paired-connector.mjs';
+import { sharedOnlyConnector, windowsSharedConnector } from '../src/pairing/paired-connector.mjs';
 
 function fixture(t, router, retryOwner) {
   const link = Object.assign(new EventEmitter(), { current: null });
@@ -35,6 +35,32 @@ async function until(check) {
   assert.ok(check());
 }
 
+test('shared-only connector stays offline until a shared desktop is available', async t => {
+  const link = Object.assign(new EventEmitter(), { current: null });
+  const selected = [], created = [];
+  link.on('selected', client => selected.push(client));
+  const connector = sharedOnlyConnector(link, client => ({
+    start() { created.push(client); },
+    async close() { this.closed = true; },
+  }));
+  t.after(() => connector.close());
+  connector.start();
+  assert.deepEqual(selected, [null]);
+  assert.deepEqual(created, []);
+
+  const client = {};
+  link.current = client;
+  link.emit('change');
+  await until(() => created.length === 1);
+  assert.equal(created[0], client);
+  assert.equal(selected.at(-1), client);
+
+  link.current = null;
+  link.emit('change');
+  await until(() => selected.at(-1) === null);
+  assert.equal(created.length, 1);
+});
+
 test('a late Windows desktop can replace initial IPC without losing the journal or switching during a write', async t => {
   const ipc = {}, queue = {}, journal = {}, client = {};
   let attempts = 0;
@@ -51,13 +77,13 @@ test('a late Windows desktop can replace initial IPC without losing the journal 
   const pending = once(f.link, 'shared-pending');
   f.set(client);
   await pending;
-  await until(() => attempts >= 2);
   assert.deepEqual(f.selected, [null]);
   assert.equal(router.createdThreadOwner, ipc);
   f.busy = false;
   await until(() => f.selected.at(-1) === client);
+  await until(() => attempts >= 2);
   for (const key of ['desktopQueue', 'createdThreadOwner', 'historicalThreadOwner']) assert.equal(router[key], queue);
-  assert.equal(f.created[1].router, router);
+  assert.equal(f.created[0].router, router);
   f.set(null);
   await until(() => f.selected.length === 3);
   assert.equal(router.journal, journal);
@@ -84,7 +110,7 @@ test('Windows reuses an in-flight runtime start when a replacement pipe arrives'
   assert.equal(count, 1);
   assert.equal(probed.length, 1);
   assert.equal(probed[0], current);
-  assert.equal(f.created[1].queue, queue);
+  assert.equal(f.created[0].queue, queue);
   f.set(null);
   await until(() => f.selected.length === 3);
   assert.equal(router.desktopQueue, fallback);

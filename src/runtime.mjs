@@ -69,7 +69,7 @@ function startConnector() {
 }
 async function startConnectorOnce() {
   const next = await createPairedDesktopConnector({ credentialPath: configPath, imagePreview,
-    ...(sharedWatcher ? { sharedLink } : {}),
+    sharedLink,
     imageUpload: process.env.HUB_IMAGE_UPLOAD === '1',
     async createOwnerRouter(hostId) {
       if (stopping) return undefined;

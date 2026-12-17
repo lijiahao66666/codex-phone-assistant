@@ -72,7 +72,7 @@ private enum DesktopSharingTests {
         precondition(manager.restartCandidate() == nil && manager.status == .multiple)
         apps = [second]
         manager.refresh()
-        precondition(manager.status == .queue)
+        precondition(manager.status == .sharingFailed)
 
         // Refusal, duplicate confirmation and timeout never lead to a forced quit.
         second.acceptsQuit = false

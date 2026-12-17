@@ -73,8 +73,8 @@ async function supportsQueueList(client) {
 
 // The Desktop pipe can arrive after the helper started, before the first
 // queue file exists, or alongside a live legacy IPC listener. Only an actual
-// shared connection can elect this route. Ordinary queue fallback continues
-// to prefer native IPC and requires the persisted queue.
+// shared connection can elect this shared queue adapter. The helper never
+// exposes it as a standalone transport.
 export async function prepareWindowsSharedQueue({ owner, codexHome, hostId, journal, trace, windows }, client, pending = () => {}) {
   if (!client || client.closed || owner.state !== 'ready' || !windowsQueueTarget(owner, windows)) return null;
   if (!existsSync(join(codexHome, '.codex-global-state.sqlite')) || !readDesktopIdentity(codexHome)) {

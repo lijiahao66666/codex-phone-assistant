@@ -23,7 +23,7 @@ function panel(platform) {
 
 test('Windows panel distinguishes connection stages and only sends actions on trusted clicks', () => {
   const p = panel('windows');
-  p.status('queue');
+  p.status('sharingFailed');
   assert.equal(p.action.textContent, '重新启动 ChatGPT');
   p.action.click({ isTrusted: false });
   assert.deepEqual(p.messages, []);
@@ -41,7 +41,7 @@ test('Windows panel distinguishes connection stages and only sends actions on tr
 
 test('Mac keeps its existing native action and a browser has no desktop controls', () => {
   const mac = panel('mac');
-  mac.window.showDesktopStatus('queue');
+  mac.window.showDesktopStatus('sharingFailed');
   mac.action.click({ isTrusted: true });
   assert.deepEqual(mac.messages, ['restart']);
   const web = panel('web');

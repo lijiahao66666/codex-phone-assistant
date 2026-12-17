@@ -3,33 +3,82 @@ import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { switchingConnector } from '../desktop/shared-link.mjs';
 import { createPreviewConnector } from '../transport/preview-connector.mjs';
 import { isCredentialStatSecure } from './credential-security.mjs';
 
+// A paired helper only exposes the desktop when ChatGPT has opened the
+// assistant's shared endpoint. Keeping this state disconnected avoids a
+// second queue transport with different control permissions.
+export function sharedOnlyConnector(link, create, retryMs = 500) {
+  let active, selected, timer, switching, stopped = false, paused = false;
+  function start() {
+    const client = link.current;
+    if (!client || client.closed) {
+      selected = null;
+      link.emit('selected', null);
+      return;
+    }
+    active = create(client);
+    active.start();
+    selected = client;
+    link.emit('selected', selected);
+  }
+  function update() {
+    clearTimeout(timer); timer = undefined;
+    if (switching || stopped || paused || selected === link.current) return;
+    switching = (async () => {
+      if (active) {
+        try { await active.beginShutdown?.(); }
+        catch { timer = setTimeout(update, retryMs); timer.unref(); return; }
+      }
+      if (stopped) return;
+      if (selected === link.current) { active?.cancelShutdown?.(); return; }
+      await active?.close?.();
+      active = null;
+      if (!stopped && link.current && !link.current.closed) start();
+      else if (!stopped) { selected = null; link.emit('selected', null); }
+    })().catch(() => {
+      if (!stopped) { selected = null; link.emit('selected', null); timer = setTimeout(update, retryMs); timer.unref(); }
+    }).finally(() => {
+      switching = null;
+      if (!stopped && !paused && selected !== link.current && !timer) {
+        timer = setTimeout(update, retryMs); timer.unref();
+      }
+    });
+  }
+  return {
+    start() { if (active || stopped) throw new Error('Connector already started or closed'); start(); link.on('change', update); },
+    async beginShutdown() { paused = true; try { await switching; await active?.beginShutdown?.(); } catch (error) { paused = false; update(); throw error; } },
+    cancelShutdown() { paused = false; active?.cancelShutdown?.(); update(); },
+    async close() { stopped = true; link.off('change', update); clearTimeout(timer); await switching; await active?.close?.(); active = null; },
+  };
+}
+
 // Do not permanently decide Windows transport availability from the first
 // startup probe. The user can launch Desktop later from the assistant window.
-// Reuse switchingConnector's write drain and the same owner and journal.
+// Reuse the same owner and journal after shared mode becomes available.
 export function windowsSharedConnector(link, router, create, { retryMs = 2000, retryOwner } = {}) {
-  let fallback, creating;
-  function rememberFallback() {
-    fallback = { desktopQueue: router.desktopQueue, createdThreadOwner: router.createdThreadOwner,
-      historicalThreadOwner: router.historicalThreadOwner };
-  }
-  if (router) rememberFallback();
+  let creating;
+  let base = router ? { desktopQueue: router.desktopQueue, createdThreadOwner: router.createdThreadOwner,
+    historicalThreadOwner: router.historicalThreadOwner } : null;
   async function ensureRouter() {
     if (!router && retryOwner) {
       creating ??= Promise.resolve().then(retryOwner).then(value => {
-        if (value) { router = value; rememberFallback(); }
+        if (value) {
+          router = value;
+          base = { desktopQueue: router.desktopQueue, createdThreadOwner: router.createdThreadOwner, historicalThreadOwner: router.historicalThreadOwner };
+        }
       }).finally(() => { creating = null; });
       await creating;
     }
   }
   const ready = Object.assign(new EventEmitter(), { current: null });
   ready.on('selected', route => link.emit('selected', route?.client ?? null));
-  const inner = switchingConnector(ready, route => {
-    const queue = route?.queue;
-    if (router) Object.assign(router, queue ? { desktopQueue: queue, createdThreadOwner: queue, historicalThreadOwner: queue } : fallback);
+  ready.on('change', () => {
+    if (!ready.current && router && base) Object.assign(router, base);
+  });
+  const inner = sharedOnlyConnector(ready, route => {
+    if (router && route?.queue) Object.assign(router, { desktopQueue: route.queue, createdThreadOwner: route.queue, historicalThreadOwner: route.queue });
     return create(route?.client ?? null, router);
   });
   let timer, generation = 0, closed = false;
@@ -103,7 +152,7 @@ export async function createPairedDesktopConnector({ credentialPath, allowInsecu
   if (sharedLink && (ownerRouter?.prepareSharedQueue || (!ownerRouter && createOwnerRouter && process.platform === 'win32'))) {
     return windowsSharedConnector(sharedLink, ownerRouter, create, { retryOwner: () => createOwnerRouter(config.hostId) });
   }
-  if (sharedLink && ownerRouter?.desktopQueue) return switchingConnector(sharedLink, create);
+  if (sharedLink) return sharedOnlyConnector(sharedLink, create);
   sharedLink?.emit('selected', null);
   return create(null);
 }

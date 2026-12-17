@@ -77,7 +77,7 @@ internal sealed class DesktopSharing(Func<DesktopSnapshot> inspect, Action launc
             _ when time < checkUntil => "checking",
             _ when view.Bridge == "ready" => "pipeFailed",
             _ when view.Bridge == "starting" => "sharingFailed",
-            _ => opened ? "bridgeMissing" : "queue"
+            _ => "sharingFailed"
         };
     }
 
@@ -103,7 +103,7 @@ internal sealed class DesktopSharing(Func<DesktopSnapshot> inspect, Action launc
 
     public DesktopInstance? RestartCandidate()
     {
-        if (Status is not ("queue" or "sharingFailed" or "stopFailed" or "fallback" or "pipeFailed" or "bridgeMissing")
+        if (Status is not ("sharingFailed" or "stopFailed" or "fallback" or "pipeFailed" or "bridgeMissing")
             || signal != "off" || observed == null) return null;
         var current = inspect();
         return !current.Other && current.App == observed ? observed : null;

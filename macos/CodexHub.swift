@@ -59,7 +59,7 @@ extension NSRunningApplication: DesktopInstance {}
 
 final class DesktopSharing {
     enum Status: String {
-        case unavailable, missing, multiple, starting, checking, connected, queue
+        case unavailable, missing, multiple, starting, checking, connected
         case stopped, stopping, startFailed, stopFailed, sharingFailed
     }
 
@@ -115,7 +115,6 @@ final class DesktopSharing {
     private var quitting: (app: DesktopInstance, deadline: TimeInterval)?
     private var failedQuit = false
     private var failedLaunch = false
-    private var openedByAssistant = false
     private var observedPID: pid_t?
     private var ready = false
     private(set) var status: Status
@@ -160,7 +159,7 @@ final class DesktopSharing {
 
     func restartCandidate() -> DesktopInstance? {
         refresh()
-        guard status == .queue || status == .stopFailed || status == .sharingFailed else { return nil }
+        guard status == .stopFailed || status == .sharingFailed else { return nil }
         let apps = running()
         guard apps.count == 1, let app = apps.first, app.processIdentifier == observedPID,
               app.bundleURL?.path == Self.app.path else { return nil }
@@ -216,7 +215,6 @@ final class DesktopSharing {
         }
         if observedPID != app.processIdentifier {
             if observedPID != nil && !newConnection { ready = false }
-            openedByAssistant = wasLaunching
             observedPID = app.processIdentifier
             checkUntil = time + 15
             failedQuit = false
@@ -224,7 +222,7 @@ final class DesktopSharing {
         if ready { set(.connected) }
         else if failedQuit { set(.stopFailed) }
         else if time < checkUntil { set(.checking) }
-        else { set(openedByAssistant ? .sharingFailed : .queue) }
+        else { set(.sharingFailed) }
     }
 }
 
@@ -353,7 +351,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "重新启动 ChatGPT？"
-        alert.informativeText = "正在运行的任务可能会中断。建议等任务完成后再重启。取消后仍可用手机收发消息。"
+        alert.informativeText = "正在运行的任务可能会中断。建议等任务完成后再重启。共享连接建立后，手机端才可以继续使用。"
         alert.addButton(withTitle: "取消").keyEquivalent = "\r"
         alert.addButton(withTitle: "重新启动").hasDestructiveAction = true
         alert.beginSheetModal(for: window) { [weak self] response in

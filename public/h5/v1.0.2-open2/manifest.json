@@ -19,8 +19,8 @@
       "bytes": 13972
     },
     "desktop.js": {
-      "sha256": "b8b3799b1a9e64c0916091089cb679fd0ba9d1b3ee94d8f1295e5211510358c2",
-      "bytes": 359969
+      "sha256": "a6d09db6d849a5f1f429e27c0631bc957bab91b574159916e0a6f040547856de",
+      "bytes": 359443
     },
     "html-sanitizer.js": {
       "sha256": "cd37898f9782adf54820c413191b5691803f0f137c799d6edcfd38523b4c2c31",
@@ -87,7 +87,7 @@
       "bytes": 4531
     }
   },
-  "sourceCommit": "b8d1f84",
+  "sourceCommit": "4e262c0",
   "sharedRootAssets": [
     "/manifest.webmanifest",
     "/download/home-entry.css",
@@ -98,5 +98,5 @@
     "/h5-bootstrap.mjs",
     "/h5-version-entry.mjs"
   ],
-  "adaptation": "Show approvals above the composer and keep the model picker stable across live updates. Keep unread state local. Explain queue-mode stop limits and allow retries after a rejected stop."
+  "adaptation": "Show approvals above the composer and keep the model picker stable across live updates. Keep unread state local and allow retries after a rejected stop."
 }

@@ -68,11 +68,11 @@ internal static class DesktopSharingChecks
         view = new(app);
         Expect("checking", 2, 0);
         now += 4001;
-        Expect("queue", 2, 0);
+        Expect("sharingFailed", 2, 0);
         if (controller.RestartCandidate() != app) throw new Exception("missing restart candidate");
         // Cancelling the dialog sends no confirmation. Changing PID or
         // receiving a late connection invalidates an outstanding confirmation.
-        Expect("queue", 2, 0);
+        Expect("sharingFailed", 2, 0);
         view = new(new DesktopInstance(123, 3));
         controller.RestartAfterConfirmation(app);
         view = new(app);
@@ -106,7 +106,7 @@ internal static class DesktopSharingChecks
         view = new(app);
         Expect("checking", 3, 3);
         now += 4001;
-        Expect("queue", 3, 3);
+        Expect("sharingFailed", 3, 3);
         view = new(null);
         Expect("stopped", 3, 3);
     }

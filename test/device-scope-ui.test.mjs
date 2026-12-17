@@ -214,16 +214,15 @@ test('active stop remains available while history recovery is still pending', as
   assert.equal(stop.options.headers['x-codex-expected-device'], deviceA);
 });
 
-test('a live queue-mode chat explains where to stop without sending a stop request', async () => {
+test('a legacy stop capability header does not expose a queue mode', async () => {
   const f = await fixture({ queueChat: true }); seed(f);
   const connecting = f.run(`connect('${thread}')`);
   await tick(); f.run("messageInput.value='';updateComposer()");
   const button = f.nodes.get('#stop-turn');
   assert.equal(button.hidden, false);
-  assert.equal(button.disabled, true);
-  assert.match(f.nodes.get('#stop-status').textContent, /队列模式下请在电脑上停止任务/);
+  assert.equal(button.disabled, false);
   await button.listeners.click();
-  assert.equal(f.requests.some(r => r.url.endsWith('/stop')), false);
+  assert.equal(f.requests.some(r => r.url.endsWith('/stop')), true);
   f.run('active.abort()');
   await connecting;
 });
@@ -244,7 +243,7 @@ test('an explicit stop rejection allows retry, while an unknown outcome stays gu
   assert.match(f.nodes.get('#stop-status').textContent, /停止结果未知/);
 });
 
-test('a queue-mode rejection updates the stop control when the current stream had no capability header', async () => {
+test('a legacy queue rejection is shown as a normal retryable stop error', async () => {
   const f = await fixture(); seed(f); f.hold();
   f.run(`messageInput.value='';activeTurnId='turn-A';updateComposer()`);
   const button = f.nodes.get('#stop-turn');
@@ -252,8 +251,8 @@ test('a queue-mode rejection updates the stop control when the current stream ha
   const stopping = button.listeners.click();
   f.release(Response.json({ error: 'stop-unavailable-in-queue' }, { status: 409 }));
   await stopping;
-  assert.equal(button.disabled, true);
-  assert.match(f.nodes.get('#stop-status').textContent, /队列模式下请在电脑上停止任务/);
+  assert.equal(button.disabled, false);
+  assert.match(f.nodes.get('#stop-status').textContent, /电脑未接受停止请求/);
 });
 
 test('a response body finishing after a device switch is rejected before its payload reaches the caller', async () => {
