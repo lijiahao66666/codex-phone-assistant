@@ -56,7 +56,7 @@ internal static class DesktopSharingChecks
         view = new(app);
         Expect("checking", 2, 0);
         now += 15001;
-        Expect("bridgeMissing", 2, 0);
+        Expect("sharingFailed", 2, 0);
         foreach (var state in new[] { "pair", "pending", "owner", "account", "capability", "connected" }) {
             controller.Signal(state);
             Expect(state, 2, 0);
