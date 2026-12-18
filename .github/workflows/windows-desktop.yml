@@ -2,7 +2,7 @@ name: Windows desktop checks
 
 on:
   push:
-    branches: [codex/windows-1.0.3-shared]
+    branches: [main]
   workflow_dispatch:
 
 permissions:

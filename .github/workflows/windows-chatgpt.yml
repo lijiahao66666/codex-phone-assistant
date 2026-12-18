@@ -1,7 +1,7 @@
 name: ChatGPT Windows desktop smoke
 on:
   push:
-    branches: [codex/windows-1.0.3-shared]
+    branches: [main]
     paths:
       - .github/workflows/windows-chatgpt.yml
       - windows/Shell/**
