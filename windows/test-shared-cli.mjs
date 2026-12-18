@@ -86,14 +86,16 @@ return OperatingSystem.IsWindows() ? await SharedCli.RunAsync(args)
   const child = spawn(packaged || dotnet, packaged ? args.slice(1) : args, { cwd: home, env });
   const exit = once(child, 'exit');
   t.after(() => { if (child.exitCode === null) child.kill(); });
-  child.stderr.resume();
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-4000); });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   let id = 0;
   async function rpc(method, params) {
     child.stdin.write(JSON.stringify({ id: ++id, method, params }) + '\n');
     for (;;) {
       const { value, done } = await lines.next();
-      assert.equal(done, false, 'bridge closed');
+      assert.equal(done, false, `bridge closed${stderr ? `: ${stderr}` : ''}`);
       const message = JSON.parse(value);
       if (message.id === id) { assert.ok(message.result, method); return message.result; }
     }
@@ -111,6 +113,10 @@ return OperatingSystem.IsWindows() ? await SharedCli.RunAsync(args)
     await wait(150);
     assert.equal((await rpc('server/diagnostics', {})).process.id, pid);
   }
+  // A shared bridge owns the CLI's stdio writer. Closing stdin immediately
+  // after the second subscriber can race the final diagnostics response on
+  // Windows, so wait for the process to report a clean idle round first.
+  await wait(250);
   child.stdin.end();
   assert.deepEqual(await exit, [0, null]);
 
